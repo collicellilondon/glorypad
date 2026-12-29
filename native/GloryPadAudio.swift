@@ -109,6 +109,7 @@ private final class PadVoice {
 
     private func renderedFramePosition() -> AVAudioFramePosition {
         guard let nodeTime = node.lastRenderTime,
+              nodeTime.isSampleTimeValid || nodeTime.isHostTimeValid,
               let playerTime = node.playerTime(forNodeTime: nodeTime),
               playerTime.isSampleTimeValid, playerTime.sampleRate > 0 else { return lastRendered }
         let position = max(0, AVAudioFramePosition(Double(playerTime.sampleTime) * format.sampleRate / playerTime.sampleRate))
