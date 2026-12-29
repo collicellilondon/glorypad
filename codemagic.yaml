@@ -1,6 +1,6 @@
 workflows:
   ios-app-store:
-    name: GloryPad 1.1 Internal TestFlight
+    name: GloryPad 1.1.3 Internal TestFlight
     instance_type: mac_mini_m2
     max_build_duration: 75
     integrations:
@@ -17,7 +17,7 @@ workflows:
         APP_NAME: GloryPad
         BUNDLE_ID: com.sergiocollicelli.glorypad
         MARKETING_VERSION: "1.1"
-        BUILD_NUMBER: "2"
+        BUILD_NUMBER: "3"
         IOS_DEPLOYMENT_TARGET: "15.0"
         XCODE_WORKSPACE: ios/App/App.xcworkspace
         XCODE_PROJECT: ios/App/App.xcodeproj
@@ -68,6 +68,8 @@ workflows:
             fi
             echo "Skipping CocoaPods install."
           fi
+      - name: Verify native iOS launch before distribution
+        script: bash scripts/ios-launch-smoke.sh
       - name: Set up code signing settings
         script: xcode-project use-profiles
       - name: Build signed IPA
@@ -154,6 +156,7 @@ workflows:
       - build/ios/ipa/*.ipa
       - "**/*.ipa"
       - build/ios/archive/*.xcarchive
+      - build/ios-launch-diagnostics/*
       - /tmp/xcodebuild_logs/*.log
       - $HOME/Library/Developer/Xcode/DerivedData/**/Build/**/*.dSYM
     publishing:
@@ -175,7 +178,7 @@ workflows:
         APP_NAME: GloryPad
         BUNDLE_ID: com.sergiocollicelli.glorypad
         MARKETING_VERSION: "1.1"
-        BUILD_NUMBER: "2"
+        BUILD_NUMBER: "3"
         IOS_DEPLOYMENT_TARGET: "15.0"
     scripts:
       - name: Install and validate web code

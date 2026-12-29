@@ -49,6 +49,17 @@ if ! /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$INFO_PLIST" | grep 
 fi
 
 
+# Capacitor 8.5's SceneDelegate owns window creation; avoid a second storyboard window.
+SCENE_DELEGATE="$IOS_DIR/App/SceneDelegate.swift"
+if [ ! -f "$SCENE_DELEGATE" ] || ! grep -q 'configurationForConnecting' "$IOS_DIR/App/AppDelegate.swift" || ! grep -q 'SceneDelegate.swift in Sources' "$PBXPROJ"; then
+  echo "iOS 27 requires a registered scene lifecycle; refusing to package an incompatible app."
+  exit 1
+fi
+/usr/libexec/PlistBuddy -c "Delete :UIApplicationSceneManifest:UISceneConfigurations:UIWindowSceneSessionRoleApplication:0:UISceneStoryboardFile" "$INFO_PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Delete :UIMainStoryboardFile" "$INFO_PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Print :UIApplicationSceneManifest:UISceneConfigurations:UIWindowSceneSessionRoleApplication:0:UISceneDelegateClassName" "$INFO_PLIST"
+plutil -lint "$INFO_PLIST"
+
 if [ -f "$PBXPROJ" ]; then
   export BUNDLE_ID MARKETING_VERSION BUILD_NUMBER DEPLOYMENT_TARGET
   ruby -0pi -e '
