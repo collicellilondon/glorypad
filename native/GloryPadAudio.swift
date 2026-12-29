@@ -52,7 +52,9 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         // Compiled out of the device binary; ordinary simulator launches also
         // do not run this test without its dedicated launch argument.
         if ProcessInfo.processInfo.arguments.contains("--glorypad-audio-qa") {
-            audioQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            // Wait for the standard web view bootstrap and initial audio-session
+            // override to settle, matching when a person can first select a pad.
+            audioQueue.asyncAfter(deadline: .now() + 8) { [weak self] in
                 self?.runSimulatorAudioQA()
             }
         }
@@ -162,13 +164,8 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         player.numberOfLoops = -1
         player.volume = 0
         let initialGain = player.volume
-        traceQA("player.prepare.begin")
-        let prepared = player.prepareToPlay()
-        traceQA("player.prepare.end:\(prepared)")
-        guard prepared else {
-            player.stop()
-            throw NSError(domain: "GloryPadAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not prepare native pad"])
-        }
+        // play() automatically prepares AVAudioPlayer. Do not separately
+        // allocate an AudioQueue: older simulator runtime deadlocked there.
         traceQA("player.play.begin")
         let started = player.play()
         traceQA("player.play.end:\(started)")

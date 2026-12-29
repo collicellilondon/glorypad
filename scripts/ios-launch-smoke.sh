@@ -14,14 +14,16 @@ xcrun simctl list devices available -j > "$OUT/devices.json"
 # Prefer a conventional phone (not the new dual-display Duo simulator)
 # and try another device if CoreSimulator cannot finish data migration.
 python3 - "$OUT/devices.json" > "$OUT/simulator-candidates.txt" <<'PY'
-import json,sys
+import json,sys,re
 data=json.load(open(sys.argv[1]))
 candidates=[]
 for runtime,devices in data["devices"].items():
     for d in devices:
         name=d.get("name","")
         if d.get("isAvailable",True) and name.startswith("iPhone"):
-            candidates.append((d.get("state")!="Booted","Duo" in name,"Pro Max" in name, runtime, name, d["udid"]))
+            match=re.search(r"iOS-(\d+)-(\d+)",runtime)
+            major,minor=map(int,match.groups()) if match else (0,0)
+            candidates.append((d.get("state")!="Booted","Duo" in name,"Pro Max" in name,-major,-minor,name,d["udid"]))
 for row in sorted(candidates):
     print(row[-1])
 if not candidates:
