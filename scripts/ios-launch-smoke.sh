@@ -14,16 +14,14 @@ xcrun simctl list devices available -j > "$OUT/devices.json"
 # Prefer a conventional phone (not the new dual-display Duo simulator)
 # and try another device if CoreSimulator cannot finish data migration.
 python3 - "$OUT/devices.json" > "$OUT/simulator-candidates.txt" <<'PY'
-import json,sys,re
+import json,sys
 data=json.load(open(sys.argv[1]))
 candidates=[]
 for runtime,devices in data["devices"].items():
     for d in devices:
         name=d.get("name","")
         if d.get("isAvailable",True) and name.startswith("iPhone"):
-            match=re.search(r"iOS-(\d+)-(\d+)",runtime)
-            major,minor=map(int,match.groups()) if match else (0,0)
-            candidates.append((d.get("state")!="Booted","Duo" in name,"Pro Max" in name,-major,-minor,name,d["udid"]))
+            candidates.append((d.get("state")!="Booted","Duo" in name,"Pro Max" in name, runtime, name, d["udid"]))
 for row in sorted(candidates):
     print(row[-1])
 if not candidates:
@@ -67,10 +65,11 @@ echo "Using iPhone simulator $DEVICE"
 xcrun simctl install "$DEVICE" "$APP"
 /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
 APP_DATA=$(xcrun simctl get_app_container "$DEVICE" "$BUNDLE_ID" data)
-QA_REPORT="$APP_DATA/Library/Caches/GloryPadAudioQA.json"
-QA_PROGRESS="$APP_DATA/Library/Caches/GloryPadAudioQA-progress.txt"
+QA_REPORT="$APP_DATA/Library/Caches/GloryPadOfflineAudioQA.json"
+QA_PROGRESS="$APP_DATA/Library/Caches/GloryPadOfflineAudioQA-progress.txt"
 rm -f "$QA_REPORT" "$QA_PROGRESS"
-LAUNCH=$(xcrun simctl launch --terminate-running-process "$DEVICE" "$BUNDLE_ID" --glorypad-audio-qa) || { echo "Simulator launch failed"; exit 1; }
+# First confirm ordinary app startup (no pad selected).
+LAUNCH=$(xcrun simctl launch --terminate-running-process "$DEVICE" "$BUNDLE_ID") || { echo "Simulator launch failed"; exit 1; }
 echo "$LAUNCH" | tee "$OUT/launch.txt"
 PID=$(echo "$LAUNCH" | awk '{print $NF}')
 if [[ ! "$PID" =~ ^[0-9]+$ ]]; then echo "No launch PID returned"; exit 1; fi
@@ -103,45 +102,52 @@ test -s "$OUT/launch.png"
 kill -0 "$PID"
 xcrun simctl spawn "$DEVICE" log show --last 2m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/runtime.log" 2>&1 || true
 echo "PASS: GloryPad stayed alive for 15 seconds after native simulator launch."
-# The simulator may spend extra time initializing its first audio device.
-# Keep the existing 15s launch/screenshot gate, then await the real result
-# for at most 30 additional seconds; never pass a missing report.
-for try in {1..10}; do
+# The second process uses a simulator-only UIViewController without a
+# WebView, native playback plugin, AVAudioSession or real output device.
+# Its engine is configured in .offline manual rendering before engine.start.
+xcrun simctl terminate "$DEVICE" "$BUNDLE_ID" || true
+QA_LAUNCH=$(xcrun simctl launch --terminate-running-process "$DEVICE" "$BUNDLE_ID" --glorypad-audio-offline-qa)
+echo "$QA_LAUNCH" | tee "$OUT/offline-launch.txt"
+QA_PID=$(echo "$QA_LAUNCH" | awk '{print $NF}')
+if [[ ! "$QA_PID" =~ ^[0-9]+$ ]]; then echo "No offline QA PID returned"; exit 1; fi
+# Allow up to 90 seconds for local AAC decoding plus an actual full loop
+# rendered to PCM. A missing report can never pass the build.
+for try in {1..30}; do
     [[ -s "$QA_REPORT" ]] && break
-    kill -0 "$PID" 2>/dev/null || break
+    kill -0 "$QA_PID" 2>/dev/null || break
     sleep 3
 done
 if [[ -s "$QA_PROGRESS" ]]; then
-    cp "$QA_PROGRESS" "$OUT/native-audio-qa-progress.txt"
-    cat "$OUT/native-audio-qa-progress.txt"
+    cp "$QA_PROGRESS" "$OUT/offline-audio-qa-progress.txt"
+    cat "$OUT/offline-audio-qa-progress.txt"
 fi
 if [[ ! -s "$QA_REPORT" ]]; then
-    echo "Native AVAudioPlayer QA report missing after timeout: $QA_REPORT"
-    if command -v sample >/dev/null 2>&1 && kill -0 "$PID" 2>/dev/null; then
-        sample "$PID" 2 1 -file "$OUT/native-audio-qa-hang.sample.txt" || true
+    echo "Offline AVAudioEngine PCM report missing after timeout: $QA_REPORT"
+    if command -v sample >/dev/null 2>&1 && kill -0 "$QA_PID" 2>/dev/null; then
+        sample "$QA_PID" 2 1 -file "$OUT/offline-audio-qa-hang.sample.txt" || true
     fi
-    xcrun simctl spawn "$DEVICE" log show --last 3m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/runtime.log" 2>&1 || true
-    tail -n 100 "$OUT/runtime.log" || true
+    xcrun simctl spawn "$DEVICE" log show --last 3m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/offline-runtime.log" 2>&1 || true
+    tail -n 100 "$OUT/offline-runtime.log" || true
     xcrun simctl terminate "$DEVICE" "$BUNDLE_ID" || true
     exit 1
 fi
-cp "$QA_REPORT" "$OUT/native-audio-qa.json"
+cp "$QA_REPORT" "$OUT/offline-audio-qa.json"
 xcrun simctl terminate "$DEVICE" "$BUNDLE_ID" || true
-python3 - "$OUT/native-audio-qa.json" <<'PY'
+python3 - "$OUT/offline-audio-qa.json" <<'PY'
 import json,sys
 report=json.load(open(sys.argv[1]))
 required={
-    "initialGainZero", "firstPlaying", "nativeLoopEnabled",
-    "firstPlayheadAdvanced", "firstTargetReached", "nativeLoopWrapped",
-    "secondInitialGainZero", "overlapPlaying", "secondNativeLoopEnabled",
-    "crossfadeComplete", "rapidTailsPreserved", "rapidTailsReleased", "stopCompleted", "playbackSession"
+    "manualOffline", "referenceAudible", "entryPCM", "actualLoopPCM",
+    "crossfadePCM", "rapidTailsPreserved", "rapidTailsReleased",
+    "masterPCM", "stopPCM"
 }
 print(json.dumps(report, indent=2, ensure_ascii=False))
 checks=report.get("checks", {})
-if report.get("schema") != 1 or report.get("passed") is not True or any(checks.get(k) is not True for k in required):
-    raise SystemExit("Native AVAudioPlayer simulator QA failed")
-measured=report.get("measurements", {})
-if (measured.get("entryFadeSeconds"), measured.get("crossfadeSeconds"), measured.get("stopFadeSeconds")) != (2.0,2.2,1.5):
-    raise SystemExit("Unexpected native fade durations")
-print("PASS: Packaged native C/E playback, zero-volume entry, loop wrap, crossfade and stop.")
+if report.get("schema") != 2 or report.get("mode") != "offline-manual-rendering" or report.get("passed") is not True or any(checks.get(k) is not True for k in required):
+    raise SystemExit("Offline native AVAudioEngine PCM QA failed")
+m=report.get("measurements", {})
+if (m.get("entryFadeSeconds"),m.get("crossfadeSeconds"),m.get("stopFadeSeconds"),m.get("controlIntervalSeconds")) != (2.0,2.2,1.5,0.01):
+    raise SystemExit("Unexpected offline fade timings")
+print("PASS: Actual packaged PCM envelope, full loop, crossfade, rapid tails, master and stop.")
+print("Physical output and screen-locked playback are NOT covered by offline QA.")
 PY

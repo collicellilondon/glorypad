@@ -96,8 +96,10 @@ source = File.read(scene)
 marker = "// BEGIN GLORYPAD_NATIVE_AUDIO"
 source = source.split(marker, 2).first
 if source.include?("window?.rootViewController = CAPBridgeViewController()")
-  source = source.sub("window?.rootViewController = CAPBridgeViewController()", "window?.rootViewController = GloryPadBridgeViewController()")
-elsif !source.include?("window?.rootViewController = GloryPadBridgeViewController()")
+  source = source.sub("window?.rootViewController = CAPBridgeViewController()", "window?.rootViewController = gloryPadRootViewController()")
+elsif source.include?("window?.rootViewController = GloryPadBridgeViewController()")
+  source = source.sub("window?.rootViewController = GloryPadBridgeViewController()", "window?.rootViewController = gloryPadRootViewController()")
+elsif !source.include?("window?.rootViewController = gloryPadRootViewController()")
   abort "Unexpected generated Capacitor SceneDelegate; cannot install audio plugin"
 end
 File.write(scene, source.rstrip + "\n\n" + marker + "\n" + File.read(plugin))
