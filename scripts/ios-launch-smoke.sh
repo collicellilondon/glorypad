@@ -11,24 +11,57 @@ else
     XC=(-project ios/App/App.xcodeproj)
 fi
 xcrun simctl list devices available -j > "$OUT/devices.json"
-DEVICE=$(python3 - "$OUT/devices.json" <<'PY'
+# Prefer a conventional phone (not the new dual-display Duo simulator)
+# and try another device if CoreSimulator cannot finish data migration.
+python3 - "$OUT/devices.json" > "$OUT/simulator-candidates.txt" <<'PY'
 import json,sys
 data=json.load(open(sys.argv[1]))
-for runtime,devices in reversed(list(data["devices"].items())):
+candidates=[]
+for runtime,devices in data["devices"].items():
     for d in devices:
-        if d.get("isAvailable", True) and d["name"].startswith("iPhone"):
-            print(d["udid"])
-            sys.exit(0)
-raise SystemExit("No available iPhone simulator")
+        name=d.get("name","")
+        if d.get("isAvailable",True) and name.startswith("iPhone"):
+            candidates.append((d.get("state")!="Booted","Duo" in name,"Pro Max" in name, runtime, name, d["udid"]))
+for row in sorted(candidates):
+    print(row[-1])
+if not candidates:
+    raise SystemExit("No available iPhone simulator")
 PY
-)
-echo "Using iPhone simulator $DEVICE"
-xcodebuild "${XC[@]}" -scheme App -configuration Release -destination "id=$DEVICE" -derivedDataPath "$DERIVED" CODE_SIGNING_ALLOWED=NO build > "$OUT/xcodebuild.log" 2>&1 || { tail -n 120 "$OUT/xcodebuild.log"; exit 1; }
+xcodebuild "${XC[@]}" -scheme App -configuration Release -destination "generic/platform=iOS Simulator" -derivedDataPath "$DERIVED" CODE_SIGNING_ALLOWED=NO build > "$OUT/xcodebuild.log" 2>&1 || { tail -n 120 "$OUT/xcodebuild.log"; exit 1; }
 APP=$(find "$DERIVED/Build/Products/Release-iphonesimulator" -maxdepth 1 -name '*.app' -print -quit)
 test -n "$APP"
 echo "Simulator application: $APP"
-xcrun simctl boot "$DEVICE" || true
-xcrun simctl bootstatus "$DEVICE" -b
+DEVICE=""
+attempt=0
+while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    attempt=$((attempt+1))
+    [[ "$attempt" -le 3 ]] || break
+    echo "Booting iPhone simulator candidate $attempt: $candidate"
+    xcrun simctl boot "$candidate" || true
+    bootlog="$OUT/boot-$attempt.log"
+    if python3 - "$candidate" <<'PY' 2>&1 | tee "$bootlog"
+import subprocess,sys
+try:
+    subprocess.run(["xcrun","simctl","bootstatus",sys.argv[1],"-b"],check=True,timeout=270)
+except (subprocess.CalledProcessError,subprocess.TimeoutExpired) as err:
+    print("Simulator boot failed:",err,flush=True)
+    raise SystemExit(1)
+PY
+    then
+        if ! grep -q 'Data Migration Failed' "$bootlog"; then
+            DEVICE="$candidate"
+            break
+        fi
+    fi
+    echo "Candidate $candidate failed to boot or migrate data, trying another"
+    xcrun simctl shutdown "$candidate" || true
+done < "$OUT/simulator-candidates.txt"
+if [[ -z "$DEVICE" ]]; then
+    echo "All selected iPhone simulators failed to boot; native audio QA cannot run."
+    exit 1
+fi
+echo "Using iPhone simulator $DEVICE"
 xcrun simctl install "$DEVICE" "$APP"
 /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
 APP_DATA=$(xcrun simctl get_app_container "$DEVICE" "$BUNDLE_ID" data)
