@@ -59,3 +59,6 @@ On a test iPhone with the private build and functional output route:
 - Keep build 4 available until these physical checks pass. This branch must not
   upload or publish without explicit release direction. A future separate
   internal-only test delivery needs approval after offline QA report.
+
+### Additional loop fidelity gate
+The first streaming run exposed invalid node timestamps, fixed before querying player time. Next run retained nonzero PCM over 64/174/291s and identical settled RMS for same-rate assets, but the initial 0–200ms comparison against a newly-started mixer failed. This strict audit now reports that original error in addition to comparing the identical 50–230ms steady-state window. It verifies the exact first PCM block (all Float32 bits) across the decoder reopen, exact native source-frame count before wrap, no early EOF, no silence, and seam sample jump against neighboring waveform deltas. This separates startup mixer priming from actual content continuity; it does not assert physical audibility. Tolerances on steady PCM remain unchanged.

@@ -82,8 +82,28 @@ private final class PadVoice {
     var retiring = false
     private(set) var loopReads = 0
     private(set) var refillCount = 0
+    private let audit: Bool
+    private var firstDigest: UInt64?
+    private var lastLoopStart: AVAudioFramePosition = 0
+    private(set) var exactHeadMatches = 0
+    private(set) var exactBoundaryMatches = 0
+    private(set) var mismatches = 0
 
-    init(url: URL, at time: TimeInterval) throws {
+    // Diagnostics only: hash all channels, bit for bit, of the exact
+    // first scheduled PCM block, and verify it after each decoder reopen.
+    private func digest(_ buffer: AVAudioPCMBuffer) -> UInt64 {
+        guard let channels = buffer.floatChannelData else { return 0 }
+        var hash: UInt64 = 14695981039346656037
+        for c in 0..<Int(buffer.format.channelCount) {
+            for i in 0..<Int(buffer.frameLength) {
+                hash = (hash ^ UInt64(channels[c][i].bitPattern)) &* 1099511628211
+            }
+        }
+        return (hash ^ UInt64(buffer.frameLength)) &* 1099511628211
+    }
+
+    init(url: URL, at time: TimeInterval, audit: Bool) throws {
+        self.audit = audit
         let reader = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
         guard reader.length > 0, reader.processingFormat.channelCount > 0,
               reader.processingFormat.channelCount <= 2 else { throw audioError("Invalid packaged PCM format") }
@@ -139,15 +159,22 @@ private final class PadVoice {
         }
         while let buffer = free.popLast() {
             if file.framePosition >= file.length {
+                if audit {
+                    if scheduledFrames - lastLoopStart == file.length { exactBoundaryMatches += 1 } else { mismatches += 1 }
+                    lastLoopStart = scheduledFrames
+                }
                 try reopenAtHead()
                 loopReads += 1
             }
+            var atHead = file.framePosition == 0
             let available = file.length - file.framePosition
             let count = AVAudioFrameCount(min(AVAudioFramePosition(Self.chunkFrames), available))
             guard count > 0 else { throw audioError("Unexpected empty packaged loop") }
             buffer.frameLength = 0
             try file.read(into: buffer, frameCount: count)
             if buffer.frameLength == 0 {
+                if audit { mismatches += 1 }
+                atHead = true
                 // Some decoders report EOF slightly before their estimated
                 // length. A wrapped read is safe; never queue empty PCM.
                 try reopenAtHead()
@@ -155,6 +182,12 @@ private final class PadVoice {
                 try file.read(into: buffer, frameCount: AVAudioFrameCount(min(AVAudioFramePosition(Self.chunkFrames), file.length)))
             }
             guard buffer.frameLength > 0 else { throw audioError("AAC stream returned no frames") }
+            if audit && atHead {
+                let value = digest(buffer)
+                if let original = firstDigest {
+                    if value == original { exactHeadMatches += 1 } else { mismatches += 1 }
+                } else { firstDigest = value }
+            }
             // Queue exact actual frameLength: the last partial chunk is not
             // padded, and the next queued chunk starts at PCM frame zero.
             // No gain reset or new player at the loop boundary.
@@ -169,6 +202,8 @@ private final class PadVoice {
         node.stop()
         scheduledFrames = 0
         lastRendered = 0
+        firstDigest = nil
+        lastLoopStart = 0
         queued.removeAll(keepingCapacity: true)
         free = slots
         try reopenAtHead()
@@ -199,6 +234,9 @@ private final class PadMixer {
     var currentPCMBytes: Int { voices.reduce(0) { $0 + $1.pcmBytes } }
     var streamRefills: Int { active?.refillCount ?? 0 }
     var sourceLoopReads: Int { active?.loopReads ?? 0 }
+    var exactLoopHeadMatches: Int { active?.exactHeadMatches ?? 0 }
+    var exactLoopBoundaryMatches: Int { active?.exactBoundaryMatches ?? 0 }
+    var decoderAuditMismatches: Int { active?.mismatches ?? 0 }
     var activeSourceRate: Double { active?.format.sampleRate ?? 0 }
 
     init(offline: Bool, initialVolume: Float, at time: TimeInterval) throws {
@@ -274,7 +312,7 @@ private final class PadMixer {
         guard voices.count < maxVoices else {
             throw audioError("PCM voice pool awaits a fading slot")
         }
-        let voice = try PadVoice(url: url, at: beforeStart)
+        let voice = try PadVoice(url: url, at: beforeStart, audit: offline)
         engine.attach(voice.node)
         engine.attach(voice.mixer)
         engine.connect(voice.node, to: voice.mixer, format: voice.format)
@@ -632,6 +670,23 @@ private enum PadOfflineQA {
         return sqrt(error / max(signal, 1e-18))
     }
 
+    // Startup volume automation can ramp the node from zero for a short
+    // period even with a zero-duration requested envelope. Compare the
+    // fully settled reference separately from the sample-exact decoder
+    // audit, and measure the actual output discontinuity at the seam.
+    static func seamMetric(_ pcm: [Float], at seconds: Double) -> (jump: Double, neighborhood: Double) {
+        let boundary = frames(seconds)
+        var jump = 0.0
+        var neighbors = 0.0
+        for i in max(1,boundary-frames(0.004))..<min(pcm.count/2,boundary+frames(0.004)) {
+            for channel in 0..<2 {
+                let delta = abs(Double(pcm[2*i+channel])-Double(pcm[2*(i-1)+channel]))
+                if i == boundary { jump = max(jump,delta) } else { neighbors = max(neighbors,delta) }
+            }
+        }
+        return (jump,neighbors)
+    }
+
     static func residentBytes() -> UInt64? {
         var info = mach_task_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
@@ -665,7 +720,9 @@ private enum PadOfflineQA {
         let head = try graph.render(frames: frames(0.5))
         let sustainedMin = try renderSustained(graph, frames: max(0,frames(duration-0.25)-frames(graph.time)))
         let wrap = try graph.render(frames: frames(0.5))
-        let err = relativePCMError(wrap, at: 0.25, head, at: 0, duration: 0.2)
+        let fullError = relativePCMError(wrap, at: 0.25, head, at: 0, duration: 0.2)
+        let err = relativePCMError(wrap, at: 0.30, head, at: 0.05, duration: 0.18)
+        let seam = seamMetric(wrap, at: 0.25)
         let before = rms(wrap,0.03,0.22), after = rms(wrap,0.28,0.47)
         let initial = rms(head,0.03,0.22)
         let refills = graph.streamRefills
@@ -674,14 +731,17 @@ private enum PadOfflineQA {
         let payload: [String: Any] = [
             "durationSeconds": duration, "sampleRate": graph.activeSourceRate,
             "headRMS": initial, "beforeWrapRMS": before, "afterWrapRMS": after,
-            "normalizedSampleError": err, "minimumQuarterSecondRMS": sustainedMin, "refilledChunks": refills,
+            "normalizedSampleError": err, "includingStartupError": fullError,
+            "exactDecoderHeadMatches": graph.exactLoopHeadMatches, "exactDecoderBoundaryMatches": graph.exactLoopBoundaryMatches,
+            "decoderAuditMismatches": graph.decoderAuditMismatches, "seamJump": seam.jump, "nearbyMaxSampleDelta": seam.neighborhood,
+            "minimumQuarterSecondRMS": sustainedMin, "refilledChunks": refills,
             "sourceWrapsQueued": loops, "peakPCMBufferBytes": bytes,
             "peakSecondsQueued": graph.peakQueuedSeconds,
             "residentBytes": residentBytes() ?? 0
         ]
         let passed = graph.isManual && graph.activeID == id && graph.voiceCount == 1 &&
             before > 1e-5 && after > 1e-5 && abs(after/max(initial,1e-9)-1) < 0.03 &&
-            err < (graph.activeSourceRate == sampleRate ? 1e-5 : 0.015) && sustainedMin > 1e-5 && refills > PadVoice.slotCount && loops >= 1 && bytes <= 3*1024*1024
+            err < (graph.activeSourceRate == sampleRate ? 1e-5 : 0.015) && graph.exactLoopHeadMatches >= 1 && graph.exactLoopBoundaryMatches >= 1 && graph.decoderAuditMismatches == 0 && seam.jump <= max(0.005, seam.neighborhood*1.5) && sustainedMin > 1e-5 && refills > PadVoice.slotCount && loops >= 1 && bytes <= 3*1024*1024
         graph.stop(fade: 0, at: graph.time)
         graph.engine.stop()
         return (passed,payload)
@@ -751,11 +811,19 @@ private enum PadOfflineQA {
             measures["loopPCMBefore"] = wrapBefore
             measures["loopPCMAfter"] = wrapAfter
             measures["loopHeadPCM"] = head
-            let sampleError = relativePCMError(wrap, at: 0.25, reference, at: 0, duration: 0.2)
+            let fullSampleError = relativePCMError(wrap, at: 0.25, reference, at: 0, duration: 0.2)
+            let sampleError = relativePCMError(wrap, at: 0.30, reference, at: 0.05, duration: 0.18)
+            let seam = seamMetric(wrap, at: 0.25)
+            measures["foundationIncludingStartupError"] = fullSampleError
+            measures["foundationExactDecoderHeadMatches"] = mixer.exactLoopHeadMatches
+            measures["foundationExactDecoderBoundaryMatches"] = mixer.exactLoopBoundaryMatches
+            measures["foundationDecoderAuditMismatches"] = mixer.decoderAuditMismatches
+            measures["foundationSeamJump"] = seam.jump
+            measures["foundationNearbyMaxSampleDelta"] = seam.neighborhood
             measures["foundationLoopNormalizedSampleError"] = sampleError
             measures["foundationRefilledChunks"] = mixer.streamRefills
             measures["foundationSourceWrapsQueued"] = mixer.sourceLoopReads
-            checks["actualLoopPCM"] = sampleError < (mixer.activeSourceRate == sampleRate ? 1e-5 : 0.015) && foundationMin > 1e-5 && mixer.streamRefills > PadVoice.slotCount &&
+            checks["actualLoopPCM"] = sampleError < (mixer.activeSourceRate == sampleRate ? 1e-5 : 0.015) && mixer.exactLoopHeadMatches >= 1 && mixer.exactLoopBoundaryMatches >= 1 && mixer.decoderAuditMismatches == 0 && seam.jump <= max(0.005, seam.neighborhood*1.5) && foundationMin > 1e-5 && mixer.streamRefills > PadVoice.slotCount &&
                 mixer.sourceLoopReads >= 1 && wrapBefore > 1e-5 && wrapAfter > 1e-5 &&
                 wrapAfter / max(head, 1e-9) > 0.55 && wrapAfter / max(head, 1e-9) < 1.6 &&
                 mixer.activeID == first && mixer.voiceCount == 1 && mixer.gain(for: first, at: mixer.time) > 0.99
