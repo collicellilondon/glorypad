@@ -42,6 +42,7 @@ const padsGrid = document.querySelector("#padsGrid");
 const activeNote = document.querySelector("#activeNote");
 const pulseRing = document.querySelector("#pulseRing");
 const volumeSlider = document.querySelector("#volume");
+const liveVolumeSlider = document.querySelector("#liveVolume");
 const homeButton = document.querySelector("#homeButton");
 const topHomeButton = document.querySelector("#topHomeButton");
 const homeConfigButton = document.querySelector("#homeConfigButton");
@@ -78,6 +79,8 @@ const chromaticNotesElement = document.querySelector("#chromaticNotes");
 
 let activePad = null;
 let activeAudio = null;
+let pendingAudio = null;
+let playbackEpoch = 0;
 let audioContext = null;
 let synthNodes = null;
 let currentLibrary = padLibraries[0];
@@ -86,6 +89,11 @@ const managedAudios = new Set();
 let currentLanguage = localStorage.getItem("gloryPadLanguage") || "pt-BR";
 let currentView = "live";
 let currentSoundCategory = "all";
+let favoriteLibraries = new Set();
+try {
+  const saved = JSON.parse(localStorage.getItem("gloryPadFavoriteLibraries") || "[]");
+  if (Array.isArray(saved)) favoriteLibraries = new Set(saved.filter(id => padLibraries.some(lib => lib.id === id)));
+} catch (_) {}
 let soundSearchQuery = "";
 let tunerController = null;
 let tunerState = null;
@@ -189,7 +197,9 @@ const LOOP_START_GUARD_MS = 420;
 const DEFAULT_MASTER_VOLUME = 0.75;
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 const readStoredVolume = () => {
-  const storedVolume = Number(localStorage.getItem("gloryPadMasterVolume"));
+  const rawVolume = localStorage.getItem("gloryPadMasterVolume");
+  if (rawVolume === null || rawVolume.trim() === "") return DEFAULT_MASTER_VOLUME;
+  const storedVolume = Number(rawVolume);
   return Number.isFinite(storedVolume) ? clamp(storedVolume, 0, 1) : DEFAULT_MASTER_VOLUME;
 };
 let masterVolume = readStoredVolume();
@@ -197,8 +207,19 @@ const masterGainValue = () => masterVolume;
 const smoothFade = (progress) => progress * progress * progress * (progress * (progress * 6 - 15) + 10);
 const t = (key) => translations[currentLanguage]?.[key] || translations["pt-BR"][key] || key;
 
-if (volumeSlider) {
-  volumeSlider.value = String(Math.round(masterVolume * 100));
+function syncVolumeSliders() {
+  [volumeSlider, liveVolumeSlider].forEach((slider) => {
+    if (slider) slider.value = String(Math.round(masterVolume * 100));
+  });
+}
+syncVolumeSliders();
+
+function setAudioSessionType(type) {
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = type;
+  } catch (_) {
+    // Unsupported WebViews still use the native app's audio session.
+  }
 }
 
 function clearAudioFade(audio) {
@@ -209,117 +230,168 @@ function clearAudioFade(audio) {
 
 function clearAudioLoop(audio) {
   if (!audio) return;
-
-  if (audio.gloryLoopTimer) {
-    window.clearTimeout(audio.gloryLoopTimer);
-    audio.gloryLoopTimer = null;
-  }
-
+  window.clearTimeout(audio.gloryLoopTimer);
+  audio.gloryLoopTimer = null;
   if (audio.gloryLoopHandler) {
-    audio.removeEventListener("loadedmetadata", audio.gloryLoopHandler);
+    ["loadedmetadata", "timeupdate", "playing", "ratechange"].forEach((event) => {
+      audio.removeEventListener(event, audio.gloryLoopHandler);
+    });
     audio.gloryLoopHandler = null;
   }
 }
 
+function disposeAudio(audio, shouldReset = true) {
+  if (!audio) return;
+  clearAudioLoop(audio);
+  clearAudioFade(audio);
+  audio.pause();
+  if (shouldReset) {
+    try { audio.currentTime = 0; } catch (_) {}
+  }
+  managedAudios.delete(audio);
+  if (pendingAudio === audio) pendingAudio = null;
+  if (activeAudio === audio) activeAudio = null;
+}
+
+function cancelPendingAudio() {
+  if (pendingAudio) disposeAudio(pendingAudio);
+}
+
+function createPadAudio(src) {
+  const audio = new Audio(src);
+  audio.preload = "auto";
+  // Native looping remains on even during crossfades: it survives suspended JS timers.
+  audio.loop = true;
+  audio.gloryFadeGain = 0;
+  audio.gloryFadeTargetGain = 1;
+  try {
+    audio.volume = 0;
+    audio.gloryCanFade = audio.volume < 0.01;
+  } catch (_) {
+    audio.gloryCanFade = false;
+  }
+  if (!audio.gloryCanFade) audio.gloryFadeGain = 1;
+  managedAudios.add(audio);
+  return audio;
+}
+
 function configureAudioLoop(audio, library) {
   clearAudioLoop(audio);
-
-  audio.loop = false;
+  audio.loop = true;
+  audio.gloryLibrary = library;
+  audio.gloryLastTime = audio.currentTime || 0;
+  audio.gloryLoopAttempted = false;
   audio.gloryLoopHandler = () => scheduleSeamlessLoop(audio, library);
-
-  if (Number.isFinite(audio.duration) && audio.duration > 0) {
-    audio.gloryLoopHandler();
-  } else {
-    audio.addEventListener("loadedmetadata", audio.gloryLoopHandler, { once: true });
+  if (audio.gloryCanFade) {
+    ["loadedmetadata", "timeupdate", "playing", "ratechange"].forEach((event) => {
+      audio.addEventListener(event, audio.gloryLoopHandler);
+    });
   }
+  scheduleSeamlessLoop(audio, library);
 }
 
 function scheduleSeamlessLoop(audio, library) {
-  if (!managedAudios.has(audio) || audio.gloryIsFadingOut) return;
+  window.clearTimeout(audio.gloryLoopTimer);
+  audio.gloryLoopTimer = null;
+  if (
+    activeAudio !== audio || !managedAudios.has(audio) || audio.gloryIsFadingOut ||
+    pendingAudio || document.hidden || !audio.gloryCanFade || audio.paused
+  ) return;
 
-  const durationMs = Number.isFinite(audio.duration) ? audio.duration * 1000 : 0;
-  if (!durationMs) {
-    audio.gloryLoopTimer = window.setTimeout(() => scheduleSeamlessLoop(audio, library), 500);
+  const durationMs = audio.duration * 1000;
+  const currentTime = audio.currentTime || 0;
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+  if (currentTime + 0.3 < audio.gloryLastTime) audio.gloryLoopAttempted = false;
+  audio.gloryLastTime = currentTime;
+  const rate = Math.max(audio.playbackRate || 1, 0.1);
+  const remainingMs = (durationMs - currentTime * 1000) / rate;
+  const crossfadeMs = Math.min(library.loopCrossfadeMs || DEFAULT_LOOP_CROSSFADE_MS, durationMs * 0.42 / rate);
+  if (audio.gloryLoopAttempted || crossfadeMs < 1000) return;
+
+  if (remainingMs > crossfadeMs + LOOP_START_GUARD_MS) {
+    audio.gloryLoopTimer = window.setTimeout(
+      () => scheduleSeamlessLoop(audio, library),
+      Math.max(100, remainingMs - crossfadeMs - LOOP_START_GUARD_MS),
+    );
     return;
   }
+  // Too late for a clean handoff: let native looping carry the sound instead.
+  if (remainingMs < 800) return;
 
-  const crossfadeMs = Math.min(library.loopCrossfadeMs || DEFAULT_LOOP_CROSSFADE_MS, durationMs * 0.42);
-  const nextStartDelayMs = Math.max(durationMs - crossfadeMs - LOOP_START_GUARD_MS, 0);
-  const nextAudio = new Audio(audio.currentSrc || audio.src);
-  nextAudio.preload = "auto";
-  nextAudio.volume = 0;
-  nextAudio.gloryFadeGain = 0;
-  nextAudio.gloryFadeTargetGain = 1;
-  nextAudio.load();
-
-  audio.gloryLoopTimer = window.setTimeout(() => {
-    if (!managedAudios.has(audio) || audio.gloryIsFadingOut) return;
-
-    managedAudios.add(nextAudio);
-    configureAudioLoop(nextAudio, library);
+  audio.gloryLoopAttempted = true;
+  const epoch = playbackEpoch;
+  const startedFrom = currentTime;
+  const nextAudio = createPadAudio(audio.currentSrc || audio.src);
+  nextAudio.gloryLoopSuccessor = true;
+  pendingAudio = nextAudio;
+  if (!nextAudio.gloryCanFade) {
+    disposeAudio(nextAudio);
+    return;
+  }
+  nextAudio.play().then(() => {
+    if (
+      epoch !== playbackEpoch || pendingAudio !== nextAudio || activeAudio !== audio ||
+      document.hidden || !managedAudios.has(nextAudio) || audio.currentTime + 0.3 < startedFrom
+    ) {
+      disposeAudio(nextAudio);
+      return;
+    }
+    const leftMs = (audio.duration - audio.currentTime) * 1000 / rate;
+    if (leftMs < 650) {
+      disposeAudio(nextAudio);
+      return;
+    }
+    pendingAudio = null;
     activeAudio = nextAudio;
-
-    nextAudio
-      .play()
-      .then(() => {
-        fadeAudioTo(nextAudio, 1, crossfadeMs);
-        fadeOutAndDispose(audio, crossfadeMs);
-      })
-      .catch(() => {
-        managedAudios.delete(nextAudio);
-        if (activeAudio === nextAudio) activeAudio = audio;
-        audio.loop = true;
-      });
-  }, nextStartDelayMs);
+    const fadeMs = Math.min(crossfadeMs, leftMs - 100);
+    fadeAudioTo(nextAudio, 1, fadeMs);
+    fadeOutAndDispose(audio, fadeMs);
+    configureAudioLoop(nextAudio, library);
+  }).catch(() => disposeAudio(nextAudio));
 }
 
 function fadeOutAndDispose(audio, duration, shouldReset = true) {
   if (!audio) return;
+  if (audio === pendingAudio || !audio.gloryCanFade || document.hidden || audio.paused) {
+    disposeAudio(audio, shouldReset);
+    return;
+  }
   audio.gloryIsFadingOut = true;
   clearAudioLoop(audio);
-  fadeAudioTo(audio, 0, duration, () => {
-    audio.pause();
-    if (shouldReset) audio.currentTime = 0;
-    managedAudios.delete(audio);
-    audio.gloryIsFadingOut = false;
-    if (activeAudio === audio) activeAudio = null;
-  });
+  fadeAudioTo(audio, 0, duration, () => disposeAudio(audio, shouldReset));
 }
 
 function fadeOutAllManagedAudios(duration = STOP_FADE_MS) {
-  [...managedAudios].forEach((audio) => {
-    fadeOutAndDispose(audio, duration);
-  });
+  [...managedAudios].forEach((audio) => fadeOutAndDispose(audio, duration));
 }
 
 function syncAudioVolume(audio) {
   if (!audio) return;
   const fadeGain = Number.isFinite(audio.gloryFadeGain) ? audio.gloryFadeGain : 1;
-  audio.volume = clamp(fadeGain * masterGainValue(), 0, 1);
+  try {
+    audio.volume = clamp(fadeGain * masterGainValue(), 0, 1);
+  } catch (_) {}
+  if (!audio.gloryCanFade) audio.muted = masterGainValue() === 0;
 }
 
 function fadeAudioTo(audio, targetVolume, duration = AUDIO_FADE_IN_MS, onComplete) {
   if (!audio) return;
-
   clearAudioFade(audio);
-  const startVolume = clamp(
-    Number.isFinite(audio.gloryFadeGain) ? audio.gloryFadeGain : audio.volume / Math.max(masterGainValue(), 0.001),
-    0,
-    1,
-  );
-  const startedAt = performance.now();
   audio.gloryFadeTargetGain = clamp(targetVolume, 0, 1);
-
+  if (!audio.gloryCanFade || document.hidden || duration <= 0) {
+    audio.gloryFadeGain = audio.gloryFadeTargetGain;
+    syncAudioVolume(audio);
+    onComplete?.();
+    return;
+  }
+  const startVolume = clamp(Number.isFinite(audio.gloryFadeGain) ? audio.gloryFadeGain : 1, 0, 1);
+  const startedAt = performance.now();
   audio.gloryFadeTimer = window.setInterval(() => {
     const progress = Math.min((performance.now() - startedAt) / duration, 1);
-    const easedProgress = smoothFade(progress);
-    audio.gloryFadeGain = startVolume + (audio.gloryFadeTargetGain - startVolume) * easedProgress;
+    audio.gloryFadeGain = startVolume + (audio.gloryFadeTargetGain - startVolume) * smoothFade(progress);
     syncAudioVolume(audio);
-
     if (progress >= 1) {
       clearAudioFade(audio);
-      audio.gloryFadeGain = audio.gloryFadeTargetGain;
-      syncAudioVolume(audio);
       onComplete?.();
     }
   }, AUDIO_FADE_FRAME_MS);
@@ -327,6 +399,25 @@ function fadeAudioTo(audio, targetVolume, duration = AUDIO_FADE_IN_MS, onComplet
 
 function fadeOutAudio(audio, shouldReset = true) {
   fadeOutAndDispose(audio, AUDIO_FADE_OUT_MS, shouldReset);
+}
+
+function settleBackgroundAudio() {
+  // Backgrounded pages may throttle both fade and loop timers. Keep precisely
+  // one native-looping source at its intended gain and let the OS play it.
+  if (pendingAudio?.gloryLoopSuccessor) cancelPendingAudio();
+  for (const audio of [...managedAudios]) {
+    if (audio === pendingAudio) continue; // first requested source still starting
+    if (audio !== activeAudio) {
+      disposeAudio(audio);
+      continue;
+    }
+    clearAudioFade(audio);
+    window.clearTimeout(audio.gloryLoopTimer);
+    audio.gloryLoopTimer = null;
+    audio.gloryFadeGain = 1;
+    syncAudioVolume(audio);
+    audio.loop = true;
+  }
 }
 
 function lockDarkTheme() {
@@ -359,9 +450,11 @@ function setView(view) {
 
   if (isTuner) {
     stopCurrentPad();
+    setAudioSessionType("play-and-record");
     startTuner();
   } else {
     stopTuner();
+    setAudioSessionType("playback");
   }
 
   liveView.classList.toggle("is-hidden", !isLive);
@@ -603,7 +696,7 @@ function getVisibleLibraries() {
     const meta = getCollectionMeta(library);
     const categoryMatches =
       currentSoundCategory === "all" ||
-      (currentSoundCategory === "favorites" ? meta.isFavorite : meta.categories.includes(currentSoundCategory));
+      (currentSoundCategory === "favorites" ? favoriteLibraries.has(library.id) : meta.categories.includes(currentSoundCategory));
 
     if (!categoryMatches) return false;
     if (!query) return true;
@@ -653,14 +746,17 @@ function renderLibraries() {
       (library) => {
         const meta = getCollectionMeta(library);
         return `
-        <button class="library-row" type="button" data-library-id="${library.id}" aria-pressed="${library.id === currentLibrary.id}">
-          <span class="library-index" aria-hidden="true">${meta.number}</span>
-          <span class="library-copy">
-            <strong>Pad</strong>
-            <small>Collection</small>
-          </span>
-          <span class="library-state" aria-hidden="true"></span>
-        </button>
+        <div class="library-item">
+          <button class="library-row" type="button" data-library-id="${library.id}" aria-pressed="${library.id === currentLibrary.id}">
+            <span class="library-index" aria-hidden="true">${meta.number}</span>
+            <span class="library-copy">
+              <strong>${getLibraryDisplayName(library)}</strong>
+              <small>${currentLanguage === "en" ? "12 continuous keys" : "12 tonalidades contínuas"}</small>
+            </span>
+            <span class="library-state" aria-hidden="true"></span>
+          </button>
+          <button class="favorite-button" type="button" data-favorite-id="${library.id}" aria-pressed="${favoriteLibraries.has(library.id)}" aria-label="${currentLanguage === "en" ? "Favorite" : "Favoritar"} ${getLibraryDisplayName(library)}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.75 5.58 6.16.9-4.46 4.34 1.05 6.13L12 17.26l-5.5 2.89 1.05-6.13L3.1 9.68l6.15-.9z"/></svg></button>
+        </div>
       `;
       },
     )
@@ -703,6 +799,8 @@ function stopSynth() {
 }
 
 function stopCurrentPad() {
+  playbackEpoch += 1;
+  cancelPendingAudio();
   fadeOutAllManagedAudios();
   activeAudio = null;
   stopSynth();
@@ -751,8 +849,9 @@ function playSynthPad(pad) {
   synthNodes = { gain, oscillators };
 }
 
-function updateVolume() {
-  masterVolume = clamp(Number(volumeSlider.value) / 100, 0, 1);
+function updateVolume(event) {
+  masterVolume = clamp(Number(event?.currentTarget?.value ?? volumeSlider?.value ?? liveVolumeSlider?.value) / 100, 0, 1);
+  syncVolumeSliders();
   localStorage.setItem("gloryPadMasterVolume", String(masterVolume));
 
   [...managedAudios].forEach((audio) => {
@@ -764,54 +863,68 @@ function updateVolume() {
   }
 }
 
-function playPad(pad) {
-  if (activePad === pad) {
-    stopCurrentPad();
+function playPad(pad, force = false) {
+  if (!pad || (!force && activePad === pad)) {
+    if (pad) stopCurrentPad();
     return;
   }
+  const epoch = ++playbackEpoch;
+  cancelPendingAudio();
+  // Do not accumulate long tails when the player taps several notes quickly.
+  for (const audio of [...managedAudios]) {
+    if (audio !== activeAudio) disposeAudio(audio);
+  }
 
-  const outgoingAudios = [...managedAudios];
-  const hadSynthPad = Boolean(synthNodes);
-
+  const outgoingAudio = activeAudio;
+  if (outgoingAudio) clearAudioLoop(outgoingAudio);
+  const library = currentLibrary;
   setActivePad(pad);
+  setAudioSessionType("playback");
 
-  const file = pad.files[currentLibrary.id];
-  if (!file) {
-    outgoingAudios.forEach((audio) => fadeOutAudio(audio));
-    if (hadSynthPad) stopSynth();
+  function fallback() {
+    if (epoch !== playbackEpoch || activePad !== pad) return;
+    if (outgoingAudio) fadeOutAudio(outgoingAudio);
     activeAudio = null;
+    stopSynth();
     playSynthPad(pad);
+  }
+
+  const file = pad.files[library.id];
+  if (!file) {
+    fallback();
     return;
   }
 
-  const audio = new Audio(`${currentLibrary.folder}/${encodeURIComponent(file)}`);
-  audio.preload = "auto";
-  configureAudioLoop(audio, currentLibrary);
-  audio.gloryFadeGain = 0;
-  audio.gloryFadeTargetGain = 1;
-  audio.volume = 0;
-  activeAudio = audio;
-  managedAudios.add(audio);
-
-  audio
-    .play()
-    .then(() => {
-      if (hadSynthPad) stopSynth();
-      fadeAudioTo(audio, 1, AUDIO_FADE_IN_MS);
-      outgoingAudios.forEach((outgoingAudio) => fadeOutAudio(outgoingAudio));
-    })
-    .catch(() => {
-      if (activeAudio === audio) activeAudio = null;
-      outgoingAudios.forEach((outgoingAudio) => fadeOutAudio(outgoingAudio));
-      if (hadSynthPad) stopSynth();
-      playSynthPad(pad);
-    });
+  const audio = createPadAudio(`${library.folder}/${encodeURIComponent(file)}`);
+  // Where volume writes aren't supported (some iOS WebViews), avoid audible
+  // double playback: stop the old source before starting the native loop.
+  if (outgoingAudio && !audio.gloryCanFade) disposeAudio(outgoingAudio);
+  pendingAudio = audio;
+  syncAudioVolume(audio);
+  audio.play().then(() => {
+    if (epoch !== playbackEpoch || pendingAudio !== audio || activePad !== pad) {
+      disposeAudio(audio);
+      return;
+    }
+    pendingAudio = null;
+    activeAudio = audio;
+    stopSynth();
+    fadeAudioTo(audio, 1, AUDIO_FADE_IN_MS);
+    if (outgoingAudio && managedAudios.has(outgoingAudio)) fadeOutAudio(outgoingAudio);
+    configureAudioLoop(audio, library);
+  }).catch(() => {
+    disposeAudio(audio);
+    fallback();
+  });
 }
 
 function selectLibrary(libraryId) {
-  currentLibrary = padLibraries.find((library) => library.id === libraryId) || padLibraries[0];
+  const nextLibrary = padLibraries.find((library) => library.id === libraryId) || padLibraries[0];
+  if (nextLibrary === currentLibrary) return;
+  const playingPad = activePad;
+  currentLibrary = nextLibrary;
   updateLibraryUi();
-  stopCurrentPad();
+  if (playingPad) playPad(playingPad, true);
 }
 
 function applyLanguage(language) {
@@ -858,6 +971,15 @@ padsGrid.addEventListener("click", (event) => {
 });
 
 libraryList.addEventListener("click", (event) => {
+  const favoriteButton = event.target.closest("[data-favorite-id]");
+  if (favoriteButton) {
+    const id = favoriteButton.dataset.favoriteId;
+    if (favoriteLibraries.has(id)) favoriteLibraries.delete(id);
+    else favoriteLibraries.add(id);
+    try { localStorage.setItem("gloryPadFavoriteLibraries", JSON.stringify([...favoriteLibraries])); } catch (_) {}
+    renderLibraries();
+    return;
+  }
   const button = event.target.closest("[data-library-id]");
   if (!button) return;
   selectLibrary(button.dataset.libraryId);
@@ -905,7 +1027,8 @@ homeButton?.addEventListener("click", showHome);
 topHomeButton.addEventListener("click", showHome);
 settingsButton?.addEventListener("click", () => showPads("sounds"));
 backToLiveButton.addEventListener("click", () => setView("live"));
-volumeSlider.addEventListener("input", updateVolume);
+volumeSlider?.addEventListener("input", updateVolume);
+liveVolumeSlider?.addEventListener("input", updateVolume);
 languageSelect.addEventListener("change", () => applyLanguage(languageSelect.value));
 instrumentSelect?.addEventListener("change", () => {
   const nextInstrument = window.GloryPadTunerCore?.instruments.find((instrument) => instrument.id === instrumentSelect.value);
@@ -937,9 +1060,11 @@ instrumentCards?.addEventListener("click", (event) => {
 
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
+    settleBackgroundAudio();
     stopTuner();
-  } else if (currentView === "tuner") {
-    startTuner();
+  } else {
+    if (activeAudio?.gloryLibrary) configureAudioLoop(activeAudio, activeAudio.gloryLibrary);
+    if (currentView === "tuner") startTuner();
   }
 });
 
@@ -947,3 +1072,4 @@ toneSelect.addEventListener("change", () => {
   playPad(pads[Number(toneSelect.value)]);
   setView("live");
 });
+

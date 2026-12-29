@@ -4,12 +4,12 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>GloryPad</title>
-    <meta name="theme-color" content="#090a0d" />
+    <meta name="theme-color" content="#111821" />
     <link rel="icon" type="image/png" sizes="512x512" href="assets/icons/glorypad-icon-512.png?v=2" />
     <link rel="icon" type="image/svg+xml" href="assets/icons/glorypad-icon.svg?v=2" />
     <link rel="apple-touch-icon" sizes="180x180" href="assets/icons/apple-touch-icon.png?v=2" />
     <link rel="manifest" href="site.webmanifest?v=2" />
-    <link rel="stylesheet" href="styles.css?v=glorypad-23" />
+    <link rel="stylesheet" href="styles.css?v=glorypad-modern-1" />
   </head>
   <body>
     <main>
@@ -66,12 +66,18 @@
           </nav>
 
           <section class="view-panel live-view" id="liveView" aria-label="Pads ao vivo" data-i18n-aria="livePads">
-            <div class="active-strip">
-              <div class="pulse-ring" id="pulseRing" aria-hidden="true"></div>
-              <div>
-                <p data-i18n="activePad">Pad ativo</p>
-                <strong id="activeNote">Nenhum</strong>
+            <div class="live-console">
+              <div class="active-strip">
+                <div class="pulse-ring" id="pulseRing" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+                <div class="active-copy">
+                  <p data-i18n="activePad">Pad ativo</p>
+                  <strong id="activeNote" aria-live="polite">Nenhum</strong>
+                </div>
               </div>
+              <label class="volume-control live-volume-control">
+                <span class="setting-label" data-i18n="volume">Volume</span>
+                <input id="liveVolume" type="range" min="0" max="100" value="75" />
+              </label>
             </div>
 
             <section class="pads-grid" id="padsGrid" aria-label="Pads das 12 tonalidades" data-i18n-aria="twelveKeys"></section>
@@ -183,3 +189,4 @@
     <script src="app.js?v=glorypad-25"></script>
   </body>
 </html>
+

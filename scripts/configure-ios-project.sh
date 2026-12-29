@@ -40,6 +40,14 @@ set_plist_value "CFBundleShortVersionString" "string" "$MARKETING_VERSION"
 set_plist_value "CFBundleVersion" "string" "$BUILD_NUMBER"
 set_plist_value "ITSAppUsesNonExemptEncryption" "bool" "false"
 set_plist_value "NSMicrophoneUsageDescription" "string" "O GloryPad utiliza o microfone para detectar a afinacao do seu instrumento."
+# Enable legitimate continuous worship audio while screen is locked.
+if ! /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$INFO_PLIST" >/dev/null 2>&1; then
+  /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$INFO_PLIST"
+fi
+if ! /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" "$INFO_PLIST" | grep -Eq '^[[:space:]]*audio[[:space:]]*$'; then
+  /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$INFO_PLIST"
+fi
+
 
 if [ -f "$PBXPROJ" ]; then
   export BUNDLE_ID MARKETING_VERSION BUILD_NUMBER DEPLOYMENT_TARGET
@@ -64,3 +72,4 @@ if [ -f "$PODFILE" ]; then
 fi
 
 echo "Configured $APP_NAME iOS metadata for $BUNDLE_ID, version $MARKETING_VERSION ($BUILD_NUMBER), iOS $DEPLOYMENT_TARGET."
+

@@ -6,7 +6,7 @@ const nestedWebDist = path.join(root, "web-dist");
 const sourceDir = fs.existsSync(path.join(nestedWebDist, "index.html")) ? nestedWebDist : root;
 const outDir = path.join(root, "www");
 
-const files = ["index.html", "styles.css", "app.js", "tuner-core.js", "tuner-audio.js", "site.webmanifest", "politicadeprivacidade.html"];
+const files = ["index.html", "styles.css", "app.js", "tuner-core.js", "tuner-audio.js", "site.webmanifest", "politicadeprivacidade.html", "support.html"];
 const assetDirs = [
   "assets/icons",
   "assets/pads-foundations",
@@ -49,3 +49,4 @@ for (const dir of assetDirs) {
 }
 
 console.log(`Prepared Capacitor web bundle at ${path.relative(root, outDir)}`);
+

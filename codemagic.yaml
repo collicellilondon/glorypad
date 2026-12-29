@@ -1,8 +1,8 @@
 workflows:
   ios-app-store:
-    name: GloryPad iOS App Store
+    name: GloryPad 1.1 Internal TestFlight
     instance_type: mac_mini_m2
-    max_build_duration: 120
+    max_build_duration: 75
     integrations:
       app_store_connect: GloryPad_app_store_connect
     environment:
@@ -16,8 +16,8 @@ workflows:
       vars:
         APP_NAME: GloryPad
         BUNDLE_ID: com.sergiocollicelli.glorypad
-        MARKETING_VERSION: "1.0"
-        BUILD_NUMBER: "1"
+        MARKETING_VERSION: "1.1"
+        BUILD_NUMBER: "2"
         IOS_DEPLOYMENT_TARGET: "15.0"
         XCODE_WORKSPACE: ios/App/App.xcworkspace
         XCODE_PROJECT: ios/App/App.xcodeproj
@@ -29,8 +29,12 @@ workflows:
     scripts:
       - name: Install npm dependencies
         script: npm ci
+      - name: Validate JavaScript and playback regression tests
+        script: npm run lint && npm test
       - name: Build packaged web app
         script: npm run build
+      - name: Validate local offline pad assets
+        script: node tests/pad-assets.test.cjs
       - name: Create iOS platform if needed
         script: |
           if [ ! -d "ios" ]; then
@@ -155,4 +159,6 @@ workflows:
     publishing:
       app_store_connect:
         auth: integration
-        submit_to_testflight: true
+        submit_to_testflight: false
+        submit_to_app_store: false
+
