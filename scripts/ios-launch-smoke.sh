@@ -44,7 +44,24 @@ for t in 1 2 3; do
         exit 1
     fi
 done
-xcrun simctl io "$DEVICE" screenshot "$OUT/launch.png"
+# Xcode 27 simulators can expose multiple LCD displays.
+# Try the default, and select the primary display explicitly when required.
+if ! xcrun simctl io "$DEVICE" screenshot "$OUT/launch.png" > "$OUT/screenshot.log" 2>&1; then
+    cat "$OUT/screenshot.log"
+    if grep -q 'Cannot choose between' "$OUT/screenshot.log"; then
+        DISPLAY_ID=$(sed -nE 's/^[[:space:]]*--display=([0-9]+).*\(primary\).*/\1/p' "$OUT/screenshot.log" | head -n1)
+        if [[ -z "$DISPLAY_ID" ]]; then
+            DISPLAY_ID=$(sed -nE 's/^[[:space:]]*--display=([0-9]+).*/\1/p' "$OUT/screenshot.log" | head -n1)
+        fi
+        test -n "$DISPLAY_ID"
+        xcrun simctl io "$DEVICE" screenshot --display="$DISPLAY_ID" "$OUT/launch.png"
+    else
+        echo "Unable to capture simulator screenshot"
+        exit 1
+    fi
+fi
+test -s "$OUT/launch.png"
+kill -0 "$PID"
 xcrun simctl spawn "$DEVICE" log show --last 2m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/runtime.log" 2>&1 || true
 echo "PASS: GloryPad stayed alive for 15 seconds after native simulator launch."
 xcrun simctl terminate "$DEVICE" "$BUNDLE_ID" || true
