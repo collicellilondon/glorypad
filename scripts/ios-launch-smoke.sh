@@ -33,7 +33,8 @@ xcrun simctl install "$DEVICE" "$APP"
 /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
 APP_DATA=$(xcrun simctl get_app_container "$DEVICE" "$BUNDLE_ID" data)
 QA_REPORT="$APP_DATA/Library/Caches/GloryPadAudioQA.json"
-rm -f "$QA_REPORT"
+QA_PROGRESS="$APP_DATA/Library/Caches/GloryPadAudioQA-progress.txt"
+rm -f "$QA_REPORT" "$QA_PROGRESS"
 LAUNCH=$(xcrun simctl launch --terminate-running-process "$DEVICE" "$BUNDLE_ID" --glorypad-audio-qa) || { echo "Simulator launch failed"; exit 1; }
 echo "$LAUNCH" | tee "$OUT/launch.txt"
 PID=$(echo "$LAUNCH" | awk '{print $NF}')
@@ -67,8 +68,24 @@ test -s "$OUT/launch.png"
 kill -0 "$PID"
 xcrun simctl spawn "$DEVICE" log show --last 2m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/runtime.log" 2>&1 || true
 echo "PASS: GloryPad stayed alive for 15 seconds after native simulator launch."
+# The simulator may spend extra time initializing its first audio device.
+# Keep the existing 15s launch/screenshot gate, then await the real result
+# for at most 30 additional seconds; never pass a missing report.
+for try in {1..10}; do
+    [[ -s "$QA_REPORT" ]] && break
+    kill -0 "$PID" 2>/dev/null || break
+    sleep 3
+done
+if [[ -s "$QA_PROGRESS" ]]; then
+    cp "$QA_PROGRESS" "$OUT/native-audio-qa-progress.txt"
+    cat "$OUT/native-audio-qa-progress.txt"
+fi
 if [[ ! -s "$QA_REPORT" ]]; then
-    echo "Native AVAudioPlayer QA report missing: $QA_REPORT"
+    echo "Native AVAudioPlayer QA report missing after timeout: $QA_REPORT"
+    if command -v sample >/dev/null 2>&1 && kill -0 "$PID" 2>/dev/null; then
+        sample "$PID" 2 1 -file "$OUT/native-audio-qa-hang.sample.txt" || true
+    fi
+    xcrun simctl spawn "$DEVICE" log show --last 3m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/runtime.log" 2>&1 || true
     tail -n 100 "$OUT/runtime.log" || true
     xcrun simctl terminate "$DEVICE" "$BUNDLE_ID" || true
     exit 1
@@ -82,7 +99,7 @@ required={
     "initialGainZero", "firstPlaying", "nativeLoopEnabled",
     "firstPlayheadAdvanced", "firstTargetReached", "nativeLoopWrapped",
     "secondInitialGainZero", "overlapPlaying", "secondNativeLoopEnabled",
-    "crossfadeComplete", "stopCompleted", "playbackSession"
+    "crossfadeComplete", "rapidTailsPreserved", "rapidTailsReleased", "stopCompleted", "playbackSession"
 }
 print(json.dumps(report, indent=2, ensure_ascii=False))
 checks=report.get("checks", {})

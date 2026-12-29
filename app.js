@@ -935,7 +935,9 @@ function playPad(pad, force = false) {
   cancelPendingAudio();
   // Do not accumulate long tails when the player taps several notes quickly.
   for (const audio of [...managedAudios]) {
-    if (audio !== activeAudio) disposeAudio(audio);
+    // A fading source keeps its remaining smooth tail even if the user
+    // immediately chooses a third pad; only stale unowned sources are removed.
+    if (audio !== activeAudio && !audio.gloryIsFadingOut) disposeAudio(audio);
   }
 
   const outgoingAudio = activeAudio;

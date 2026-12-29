@@ -43,7 +43,7 @@ function harness(initial, canFade = true, nativeBridge = null) {
     const managedAudios=new Set();
     const currentLanguage='pt-BR', translations={};
     const currentLibrary={id:'foundation',folder:'fixture'};
-    const padA={files:{foundation:'a.wav'}},padB={files:{foundation:'b.wav'}};
+    const padA={files:{foundation:'a.wav'}},padB={files:{foundation:'b.wav'}},padC={files:{foundation:'c.wav'}};
     function setActivePad(p){activePad=p}
     function stopSynth(){synthNodes=null}
     function playSynthPad(){synthCount++}
@@ -184,4 +184,22 @@ test('native rejection falls back to verified web player only after native stop'
   assert.deepEqual(calls,['play','stop']);
   assert.equal(h.audios.length,1);h.audios[0].resolve();await flush();
   assert.equal(h.audios[0].loop,true);
+});
+
+test('rapid web A/B/C switch preserves older fading tail and releases all sources',async()=>{
+  const h=harness();
+  h.run('currentLibrary.bakedLoop=true;playPad(padA)');const a=h.audios[0];a.resolve();await flush();
+  h.advance(2000);
+  h.run('playPad(padB)');const b=h.audios[1];b.resolve();await flush();
+  h.advance(350);
+  h.run('playPad(padC)');const c=h.audios[2];c.resolve();await flush();
+  assert.equal(a.paused,false);
+  assert.equal(b.paused,false);
+  assert.equal(c.paused,false);
+  h.advance(2200);
+  assert.equal(a.paused,true);
+  assert.equal(b.paused,true);
+  assert.equal(c.paused,false);
+  assert.equal(h.run('managedAudios.size'),1);
+  assert.equal(c.volume,.75);
 });
