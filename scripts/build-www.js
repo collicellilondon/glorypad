@@ -45,8 +45,10 @@ for (const file of files) {
 }
 
 for (const dir of assetDirs) {
-  copyDir(path.join(sourceDir, dir), path.join(outDir, dir));
+  if (dir === "assets/icons") copyDir(path.join(sourceDir, dir), path.join(outDir, dir));
 }
+
+require("node:child_process").execFileSync(process.execPath, [path.join(root, "scripts/prepare-pad-loops.js"), sourceDir, outDir], {stdio:"inherit"});
 
 console.log(`Prepared Capacitor web bundle at ${path.relative(root, outDir)}`);
 

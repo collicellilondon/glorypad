@@ -16,5 +16,11 @@
   },
   "devDependencies": {
     "@capacitor/cli": "8.5.3"
+  },
+  "optionalDependencies": {
+    "ffmpeg-static": "5.3.0"
+  },
+  "allowScripts": {
+    "ffmpeg-static": true
   }
 }

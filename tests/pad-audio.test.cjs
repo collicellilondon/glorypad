@@ -119,3 +119,21 @@ test('volume-locked media uses single-source native looping and no duplicate han
   h.run('liveVolumeSlider.value="0";updateVolume({currentTarget:liveVolumeSlider})');
   assert.equal(b.muted,true);
 });
+
+test('baked AAC source loops natively without a second player and recovers unexpected stop',async()=>{
+  const h=harness();
+  h.run('currentLibrary.bakedLoop=true;playPad(padA)');
+  const a=h.audios[0];a.resolve();await flush();
+  assert.equal(a.loop,true);
+  a.currentTime=19.9;a.emit('timeupdate');
+  assert.equal(h.audios.length,1);
+  a.ended=true;a.paused=true;a.emit('ended');
+  assert.equal(a.currentTime,0);assert.equal(a.gloryRecovering,true);
+  a.ended=false;a.resolve();await flush();
+  assert.equal(a.paused,false);assert.equal(a.loop,true);
+  h.run('stopCurrentPad()');
+  a.emit('pause');h.advance(2000);
+  assert.equal(h.run('activePad'),null);
+  assert.equal(h.run('managedAudios.size'),0);
+  assert.equal(a.paused,true);
+});

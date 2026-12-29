@@ -19,3 +19,11 @@ for(const lib of metadata.padLibraries)for(const pad of metadata.pads){
 assert.equal(count,48);
 assert.ok(fs.existsSync(path.join(root,'www','support.html')));
 console.log('48 offline pad files in four collections, bytes:',total);
+const report=JSON.parse(fs.readFileSync(path.join(root,'www','pad-loop-report.json'),'utf8'));
+assert.equal(report.length,48);
+for(const row of report){
+ assert.ok(row.loopSeconds>12 && row.overlap>=1);
+ assert.ok(row.edgeDb.every(db=>db>=row.medianDb-16),row.file+' quiet loop boundaries');
+ assert.ok(row.bytes>1000);
+}
+console.log('48 baked continuous cycles verified; all retained sustained audio.');

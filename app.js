@@ -1,23 +1,23 @@
 const pads = [
-  { label: "C", relative: "Am", source: "D\u00f3", files: { ambient: "D\u00f3.wav", foundation: "C.mp3", organic: "C.mp3", studio: "C.mp3", warm: "C.mp3" }, frequency: 261.63 },
-  { label: "C#", relative: "A#m", source: "D\u00f3#", files: { ambient: "D\u00f3#.wav", foundation: "C#.mp3", organic: "Db.mp3", studio: "Cs.mp3", warm: "Cs.mp3" }, frequency: 277.18 },
-  { label: "D", relative: "Bm", source: "R\u00e9", files: { ambient: "R\u00e9.wav", foundation: "D.mp3", organic: "D.mp3", studio: "D.mp3", warm: "D.mp3" }, frequency: 293.66 },
-  { label: "D#", relative: "Cm", source: "R\u00e9#", files: { ambient: "R\u00e9#.wav", foundation: "Eb.mp3", organic: "Eb.mp3", studio: "Ds.mp3", warm: "Ds.mp3" }, frequency: 311.13 },
-  { label: "E", relative: "C#m", source: "Mi", files: { ambient: "Mi.wav", foundation: "E.mp3", organic: "E.mp3", studio: "E.mp3", warm: "E.mp3" }, frequency: 329.63 },
-  { label: "F", relative: "Dm", source: "F\u00e1", files: { ambient: "F\u00e1.wav", foundation: "F.mp3", organic: "F.mp3", studio: "F.mp3", warm: "F.mp3" }, frequency: 349.23 },
-  { label: "F#", relative: "D#m", source: "F\u00e1#", files: { ambient: "F\u00e1#.wav", foundation: "Gb.mp3", organic: "Gb.mp3", studio: "Fs.mp3", warm: "Fs.mp3" }, frequency: 369.99 },
-  { label: "G", relative: "Em", source: "Sol", files: { ambient: "Sol.wav", foundation: "G.mp3", organic: "G.mp3", studio: "G.mp3", warm: "G.mp3" }, frequency: 392.0 },
-  { label: "G#", relative: "Fm", source: "Sol#", files: { ambient: "Sol#.wav", foundation: "Ab.mp3", organic: "Ab.mp3", studio: "Gs.mp3", warm: "Gs.mp3" }, frequency: 415.3 },
-  { label: "A", relative: "F#m", source: "L\u00e1", files: { ambient: "L\u00e1.wav", foundation: "A.mp3", organic: "A.mp3", studio: "A.mp3", warm: "A.mp3" }, frequency: 440.0 },
-  { label: "A#", relative: "Gm", source: "L\u00e1#", files: { ambient: "L\u00e1#.wav", foundation: "Bb.mp3", organic: "Bb.mp3", studio: "As.mp3", warm: "As.mp3" }, frequency: 466.16 },
-  { label: "B", relative: "G#m", source: "Si", files: { ambient: "Si.wav", foundation: "B.mp3", organic: "B.mp3", studio: "B.mp3", warm: "B.mp3" }, frequency: 493.88 },
+  { label: "C", relative: "Am", source: "D\u00f3", files: { ambient: "D\u00f3.wav", foundation: "C.m4a", organic: "C.m4a", studio: "C.m4a", warm: "C.m4a" }, frequency: 261.63 },
+  { label: "C#", relative: "A#m", source: "D\u00f3#", files: { ambient: "D\u00f3#.wav", foundation: "C#.m4a", organic: "Db.m4a", studio: "Cs.m4a", warm: "Cs.m4a" }, frequency: 277.18 },
+  { label: "D", relative: "Bm", source: "R\u00e9", files: { ambient: "R\u00e9.wav", foundation: "D.m4a", organic: "D.m4a", studio: "D.m4a", warm: "D.m4a" }, frequency: 293.66 },
+  { label: "D#", relative: "Cm", source: "R\u00e9#", files: { ambient: "R\u00e9#.wav", foundation: "Eb.m4a", organic: "Eb.m4a", studio: "Ds.m4a", warm: "Ds.m4a" }, frequency: 311.13 },
+  { label: "E", relative: "C#m", source: "Mi", files: { ambient: "Mi.wav", foundation: "E.m4a", organic: "E.m4a", studio: "E.m4a", warm: "E.m4a" }, frequency: 329.63 },
+  { label: "F", relative: "Dm", source: "F\u00e1", files: { ambient: "F\u00e1.wav", foundation: "F.m4a", organic: "F.m4a", studio: "F.m4a", warm: "F.m4a" }, frequency: 349.23 },
+  { label: "F#", relative: "D#m", source: "F\u00e1#", files: { ambient: "F\u00e1#.wav", foundation: "Gb.m4a", organic: "Gb.m4a", studio: "Fs.m4a", warm: "Fs.m4a" }, frequency: 369.99 },
+  { label: "G", relative: "Em", source: "Sol", files: { ambient: "Sol.wav", foundation: "G.m4a", organic: "G.m4a", studio: "G.m4a", warm: "G.m4a" }, frequency: 392.0 },
+  { label: "G#", relative: "Fm", source: "Sol#", files: { ambient: "Sol#.wav", foundation: "Ab.m4a", organic: "Ab.m4a", studio: "Gs.m4a", warm: "Gs.m4a" }, frequency: 415.3 },
+  { label: "A", relative: "F#m", source: "L\u00e1", files: { ambient: "L\u00e1.wav", foundation: "A.m4a", organic: "A.m4a", studio: "A.m4a", warm: "A.m4a" }, frequency: 440.0 },
+  { label: "A#", relative: "Gm", source: "L\u00e1#", files: { ambient: "L\u00e1#.wav", foundation: "Bb.m4a", organic: "Bb.m4a", studio: "As.m4a", warm: "As.m4a" }, frequency: 466.16 },
+  { label: "B", relative: "G#m", source: "Si", files: { ambient: "Si.wav", foundation: "B.m4a", organic: "B.m4a", studio: "B.m4a", warm: "B.m4a" }, frequency: 493.88 },
 ];
 
 const padLibraries = [
-  { id: "foundation", name: "Foundation", folder: "assets/pads-foundations" },
-  { id: "organic", name: "Organic", folder: "assets/pads-organic" },
-  { id: "studio", name: "Studio", folder: "assets/pads-studio", loopCrossfadeMs: 8000 },
-  { id: "warm", name: "Warm", folder: "assets/pads-warm", loopCrossfadeMs: 8000 },
+  { id: "foundation", name: "Foundation", folder: "assets/pads-foundations", bakedLoop: true },
+  { id: "organic", name: "Organic", folder: "assets/pads-organic", bakedLoop: true },
+  { id: "studio", name: "Studio", folder: "assets/pads-studio", bakedLoop: true, loopCrossfadeMs: 8000 },
+  { id: "warm", name: "Warm", folder: "assets/pads-warm", bakedLoop: true, loopCrossfadeMs: 8000 },
 ];
 
 const soundCategories = [
@@ -232,6 +232,12 @@ function clearAudioLoop(audio) {
   if (!audio) return;
   window.clearTimeout(audio.gloryLoopTimer);
   audio.gloryLoopTimer = null;
+  if (audio.gloryRecoveryTimer) window.clearInterval(audio.gloryRecoveryTimer);
+  audio.gloryRecoveryTimer = null;
+  if (audio.gloryRecoveryHandler) {
+    ["ended", "pause", "error", "canplay"].forEach(event => audio.removeEventListener(event, audio.gloryRecoveryHandler));
+    audio.gloryRecoveryHandler = null;
+  }
   if (audio.gloryLoopHandler) {
     ["loadedmetadata", "timeupdate", "playing", "ratechange"].forEach((event) => {
       audio.removeEventListener(event, audio.gloryLoopHandler);
@@ -275,12 +281,40 @@ function createPadAudio(src) {
   return audio;
 }
 
+function recoverPadPlayback(audio) {
+  if (activeAudio !== audio || !activePad || !managedAudios.has(audio) || audio.gloryIsFadingOut ||
+      audio.gloryRecovering || pendingAudio || document.hidden) return;
+  if (!audio.paused && !audio.ended && !audio.error) return;
+  const now = performance.now();
+  if (Number.isFinite(audio.gloryLastRecoveryAt) && now - audio.gloryLastRecoveryAt < 1500) return;
+  audio.gloryLastRecoveryAt = now;
+  audio.gloryRecovering = true;
+  audio.loop = true;
+  if (audio.ended) { try { audio.currentTime = 0; } catch (_) {} }
+  if (audio.error) {
+    // Reopen the clean packaged asset once if a browser/connection error occurred.
+    if (audio.gloryReloaded) { audio.gloryRecovering = false; return; }
+    audio.gloryReloaded = true;
+    try { audio.load(); } catch (_) {}
+  }
+  // Do not resurrect a note that the user deliberately stopped or switched.
+  audio.play().then(() => {
+    audio.gloryRecovering = false;
+    if (activeAudio !== audio || !activePad || !managedAudios.has(audio)) disposeAudio(audio);
+  }).catch(() => { audio.gloryRecovering = false; });
+}
 function configureAudioLoop(audio, library) {
   clearAudioLoop(audio);
   audio.loop = true;
   audio.gloryLibrary = library;
   audio.gloryLastTime = audio.currentTime || 0;
   audio.gloryLoopAttempted = false;
+  audio.gloryRecoveryHandler = () => recoverPadPlayback(audio);
+  ["ended", "pause", "error", "canplay"].forEach(event => audio.addEventListener(event, audio.gloryRecoveryHandler));
+  audio.gloryRecoveryTimer = window.setInterval(() => recoverPadPlayback(audio), 1800);
+  // The packaged loop already contains a seamless tail-to-head crossfade.
+  // Keep a single looping native media element, including iOS with fixed volume.
+  if (library.bakedLoop) return;
   audio.gloryLoopHandler = () => scheduleSeamlessLoop(audio, library);
   if (audio.gloryCanFade) {
     ["loadedmetadata", "timeupdate", "playing", "ratechange"].forEach((event) => {
@@ -1063,7 +1097,7 @@ document.addEventListener("visibilitychange", () => {
     settleBackgroundAudio();
     stopTuner();
   } else {
-    if (activeAudio?.gloryLibrary) configureAudioLoop(activeAudio, activeAudio.gloryLibrary);
+    if (activeAudio?.gloryLibrary) { configureAudioLoop(activeAudio, activeAudio.gloryLibrary); recoverPadPlayback(activeAudio); }
     if (currentView === "tuner") startTuner();
   }
 });
