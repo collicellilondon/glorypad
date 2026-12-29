@@ -6,7 +6,7 @@ const path = require('node:path');
 const src = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
 const section = (a,b) => src.slice(src.indexOf(a), src.indexOf(b));
 
-function harness(initial, canFade = true) {
+function harness(initial, canFade = true, nativeBridge = null) {
   const audios = [], timers = new Map();
   let tick = 0, now = 0;
   const stored = new Map(initial === undefined ? [] : [['gloryPadMasterVolume', initial]]);
@@ -32,6 +32,7 @@ function harness(initial, canFade = true) {
   const ctx = vm.createContext({ Audio, document, navigator:{audioSession:{}},
     localStorage:{getItem:k=>stored.get(k)??null,setItem:(k,v)=>stored.set(k,v)},
     performance:{now:()=> now}, window:{
+      Capacitor: nativeBridge ? {getPlatform:()=> 'ios',isPluginAvailable:()=> true,Plugins:{GloryPadAudio:nativeBridge}} : undefined,
       setTimeout(fn,ms){const id=++tick;timers.set(id,{fn,ms,interval:false});return id},
       setInterval(fn,ms){const id=++tick;timers.set(id,{fn,ms,interval:true});return id},
       clearTimeout:id=>timers.delete(id), clearInterval:id=>timers.delete(id)
@@ -136,4 +137,51 @@ test('baked AAC source loops natively without a second player and recovers unexp
   assert.equal(h.run('activePad'),null);
   assert.equal(h.run('managedAudios.size'),0);
   assert.equal(a.paused,true);
+});
+
+test('web fades once on entry over two seconds and stays at selected gain across repeated baked loops',async()=>{
+  const h=harness();
+  h.run('currentLibrary.bakedLoop=true;playPad(padA)');
+  const a=h.audios[0];a.resolve();await flush();
+  assert.equal(a.volume,0);
+  h.advance(500);assert.ok(a.volume>0 && a.volume<.375);
+  h.advance(500);assert.ok(Math.abs(a.volume-.375)<.001);
+  h.advance(1000);assert.equal(a.volume,.75);
+  for(let i=0;i<8;i++) {a.currentTime=19.99;a.emit('timeupdate');a.currentTime=0;a.emit('timeupdate');h.advance(20000);assert.equal(a.volume,.75);}
+  assert.equal(h.audios.length,1);
+  h.run('playPad(padB)');const b=h.audios[1];b.resolve();await flush();
+  assert.equal(b.volume,0);h.advance(1100);assert.ok(Math.abs(a.volume-.375)<.001);assert.ok(Math.abs(b.volume-.375)<.001);
+  h.advance(1100);assert.equal(a.paused,true);assert.equal(b.volume,.75);
+  h.run('stopCurrentPad()');h.advance(750);assert.ok(Math.abs(b.volume-.375)<.001);
+  h.advance(750);assert.equal(b.paused,true);
+});
+
+test('native iOS sends a one-time fade, crossfade, volume and stop to actual plugin; lock leaves loop to native player',async()=>{
+  const calls=[];
+  const bridge=Object.fromEntries(['playPad','setVolume','stopPad','recover'].map(key=>[key,async args=>{calls.push([key,args]);}]));
+  const h=harness(undefined,false,bridge);
+  h.run('currentLibrary.bakedLoop=true;playPad(padA)');await flush();
+  assert.equal(h.audios.length,0);
+  assert.equal(calls[0][0],'playPad');assert.equal(calls[0][1].fadeMs,2000);
+  h.document.hidden=true;h.run('settleBackgroundAudio()');h.advance(200000);
+  assert.equal(calls.length,1);
+  h.document.hidden=false;h.run('recoverNativePad()');await flush();
+  assert.equal(calls.at(-1)[0],'recover');
+  h.run('playPad(padB)');await flush();
+  assert.equal(calls.at(-1)[0],'playPad');assert.equal(calls.at(-1)[1].fadeMs,2200);
+  h.run('liveVolumeSlider.value="38";updateVolume({currentTarget:liveVolumeSlider})');
+  assert.equal(calls.at(-1)[0],'setVolume');assert.equal(calls.at(-1)[1].volume,.38);
+  h.run('stopCurrentPad()');assert.equal(calls.at(-1)[0],'stopPad');assert.equal(calls.at(-1)[1].fadeMs,1500);
+  const count=calls.length;h.advance(3000);assert.equal(calls.length,count);
+});
+
+test('native rejection falls back to verified web player only after native stop',async()=>{
+  const calls=[];
+  const bridge={playPad:async()=>{calls.push('play');throw Error('fixture')},stopPad:async()=>{calls.push('stop')}};
+  const h=harness(undefined,true,bridge);
+  h.run('currentLibrary.bakedLoop=true;playPad(padA)');
+  for(let i=0;i<10;i++)await flush();
+  assert.deepEqual(calls,['play','stop']);
+  assert.equal(h.audios.length,1);h.audios[0].resolve();await flush();
+  assert.equal(h.audios[0].loop,true);
 });

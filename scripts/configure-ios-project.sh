@@ -82,5 +82,26 @@ if [ -f "$PODFILE" ]; then
   fi
 fi
 
+# Register the app-local AVAudioPlayer bridge in the generated Capacitor 8.5 scene.
+# SceneDelegate.swift already belongs to the Xcode target; this avoids brittle
+# project.pbxproj edits and runs after cap sync when the platform is generated.
+NATIVE_AUDIO_SOURCE="native/GloryPadAudio.swift"
+if [ ! -f "$NATIVE_AUDIO_SOURCE" ]; then
+  echo "Missing native audio bridge: $NATIVE_AUDIO_SOURCE"
+  exit 1
+fi
+ruby - "$SCENE_DELEGATE" "$NATIVE_AUDIO_SOURCE" <<'RUBY'
+scene, plugin = ARGV
+source = File.read(scene)
+marker = "// BEGIN GLORYPAD_NATIVE_AUDIO"
+source = source.split(marker, 2).first
+if source.include?("window?.rootViewController = CAPBridgeViewController()")
+  source = source.sub("window?.rootViewController = CAPBridgeViewController()", "window?.rootViewController = GloryPadBridgeViewController()")
+elsif !source.include?("window?.rootViewController = GloryPadBridgeViewController()")
+  abort "Unexpected generated Capacitor SceneDelegate; cannot install audio plugin"
+end
+File.write(scene, source.rstrip + "\n\n" + marker + "\n" + File.read(plugin))
+RUBY
+
 echo "Configured $APP_NAME iOS metadata for $BUNDLE_ID, version $MARKETING_VERSION ($BUILD_NUMBER), iOS $DEPLOYMENT_TARGET."
 

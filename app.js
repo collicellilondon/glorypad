@@ -188,9 +188,9 @@ const libraryNames = {
   warm: { "pt-BR": "Warm", en: "Warm" },
 };
 
-const AUDIO_FADE_IN_MS = 5200;
-const AUDIO_FADE_OUT_MS = 9200;
-const STOP_FADE_MS = 1400;
+const AUDIO_FADE_IN_MS = 2000;
+const AUDIO_FADE_OUT_MS = 2200;
+const STOP_FADE_MS = 1500;
 const AUDIO_FADE_FRAME_MS = 30;
 const DEFAULT_LOOP_CROSSFADE_MS = 9000;
 const LOOP_START_GUARD_MS = 420;
@@ -203,6 +203,33 @@ const readStoredVolume = () => {
   return Number.isFinite(storedVolume) ? clamp(storedVolume, 0, 1) : DEFAULT_MASTER_VOLUME;
 };
 let masterVolume = readStoredVolume();
+let nativePadActive = false;
+let nativePadUnavailable = false;
+let nativeRecoveryTimer = null;
+
+function getNativePadBridge() {
+  if (nativePadUnavailable) return null;
+  const cap = window.Capacitor;
+  if (cap?.getPlatform?.() !== "ios" || !cap.isPluginAvailable?.("GloryPadAudio")) return null;
+  return cap.Plugins?.GloryPadAudio || cap.registerPlugin?.("GloryPadAudio") || null;
+}
+
+function clearNativeRecovery() {
+  window.clearInterval(nativeRecoveryTimer);
+  nativeRecoveryTimer = null;
+}
+
+function recoverNativePad() {
+  if (!nativePadActive || !activePad || document.hidden) return;
+  getNativePadBridge()?.recover?.({ epoch: playbackEpoch }).catch(() => {});
+}
+
+function stopNativePad(immediate = false) {
+  clearNativeRecovery();
+  if (!nativePadActive && !immediate) return;
+  nativePadActive = false;
+  getNativePadBridge()?.stopPad({ epoch: playbackEpoch, fadeMs: immediate ? 0 : STOP_FADE_MS }).catch(() => {});
+}
 const masterGainValue = () => masterVolume;
 const smoothFade = (progress) => progress * progress * progress * (progress * (progress * 6 - 15) + 10);
 const t = (key) => translations[currentLanguage]?.[key] || translations["pt-BR"][key] || key;
@@ -834,6 +861,7 @@ function stopSynth() {
 
 function stopCurrentPad() {
   playbackEpoch += 1;
+  stopNativePad(typeof currentView !== "undefined" && currentView === "tuner");
   cancelPendingAudio();
   fadeOutAllManagedAudios();
   activeAudio = null;
@@ -887,6 +915,7 @@ function updateVolume(event) {
   masterVolume = clamp(Number(event?.currentTarget?.value ?? volumeSlider?.value ?? liveVolumeSlider?.value) / 100, 0, 1);
   syncVolumeSliders();
   localStorage.setItem("gloryPadMasterVolume", String(masterVolume));
+  if (nativePadActive) getNativePadBridge()?.setVolume({ epoch: playbackEpoch, volume: masterVolume }).catch(() => {});
 
   [...managedAudios].forEach((audio) => {
     syncAudioVolume(audio);
@@ -929,6 +958,35 @@ function playPad(pad, force = false) {
     return;
   }
 
+  const nativeBridge = getNativePadBridge();
+  if (nativeBridge && library.bakedLoop) {
+    const transitionMs = (nativePadActive || outgoingAudio) ? AUDIO_FADE_OUT_MS : AUDIO_FADE_IN_MS;
+    nativePadActive = true;
+    clearNativeRecovery();
+    // Swift controls the real gain rather than relying on WKWebView volume.
+    nativeBridge.playPad({
+      path: `${library.folder}/${file}`, epoch, volume: masterVolume,
+      fadeMs: transitionMs
+    }).then(() => {
+      if (epoch !== playbackEpoch || !nativePadActive) return;
+      if (outgoingAudio && managedAudios.has(outgoingAudio)) fadeOutAudio(outgoingAudio);
+      activeAudio = null;
+      stopSynth();
+      clearNativeRecovery();
+      nativeRecoveryTimer = window.setInterval(recoverNativePad, 1800);
+    }).catch(() => {
+      if (epoch !== playbackEpoch) return;
+      // If bundled native playback failed, stop it before the established web fallback.
+      nativeBridge.stopPad({ epoch, fadeMs: 0 }).catch(() => {}).finally(() => {
+        if (epoch !== playbackEpoch) return;
+        nativePadActive = false;
+        nativePadUnavailable = true;
+        playPad(pad, true);
+      });
+    });
+    return;
+  }
+
   const audio = createPadAudio(`${library.folder}/${encodeURIComponent(file)}`);
   // Where volume writes aren't supported (some iOS WebViews), avoid audible
   // double playback: stop the old source before starting the native loop.
@@ -943,7 +1001,7 @@ function playPad(pad, force = false) {
     pendingAudio = null;
     activeAudio = audio;
     stopSynth();
-    fadeAudioTo(audio, 1, AUDIO_FADE_IN_MS);
+    fadeAudioTo(audio, 1, outgoingAudio ? AUDIO_FADE_OUT_MS : AUDIO_FADE_IN_MS);
     if (outgoingAudio && managedAudios.has(outgoingAudio)) fadeOutAudio(outgoingAudio);
     configureAudioLoop(audio, library);
   }).catch(() => {
@@ -1097,6 +1155,7 @@ document.addEventListener("visibilitychange", () => {
     settleBackgroundAudio();
     stopTuner();
   } else {
+    recoverNativePad();
     if (activeAudio?.gloryLibrary) { configureAudioLoop(activeAudio, activeAudio.gloryLibrary); recoverPadPlayback(activeAudio); }
     if (currentView === "tuner") startTuner();
   }
