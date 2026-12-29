@@ -110,9 +110,9 @@ QA_LAUNCH=$(xcrun simctl launch --terminate-running-process "$DEVICE" "$BUNDLE_I
 echo "$QA_LAUNCH" | tee "$OUT/offline-launch.txt"
 QA_PID=$(echo "$QA_LAUNCH" | awk '{print $NF}')
 if [[ ! "$QA_PID" =~ ^[0-9]+$ ]]; then echo "No offline QA PID returned"; exit 1; fi
-# Allow up to 150 seconds for local AAC decoding plus an actual full loop
+# Allow up to 600 seconds for all 48 packaged AAC files, each full loop
 # rendered to PCM. A missing report can never pass the build.
-for try in {1..50}; do
+for try in {1..200}; do
     [[ -s "$QA_REPORT" ]] && break
     kill -0 "$QA_PID" 2>/dev/null || break
     sleep 3
@@ -140,7 +140,7 @@ required={
     "manualOffline", "referenceAudible", "entryPCM", "actualLoopPCM",
     "crossfadePCM", "rapidTailsPreserved", "rapidTailsReleased",
     "masterPCM", "stopPCM", "studioStreamLoop", "warmStreamLoop",
-    "longBankRapid", "longBankTailsReleased", "poolBound"
+    "longBankRapid", "longBankTailsReleased", "poolBound", "all48StreamedLoops", "seamCacheBound"
 }
 print(json.dumps(report, indent=2, ensure_ascii=False))
 checks=report.get("checks", {})
@@ -151,6 +151,10 @@ if (m.get("entryFadeSeconds"),m.get("crossfadeSeconds"),m.get("stopFadeSeconds")
     raise SystemExit("Unexpected offline fade timings")
 if m.get("peakPCMBufferBytes", 999999999) > m.get("pcmPoolHardLimitBytes", 0):
     raise SystemExit("PCM buffer pool exceeded bounded allocation")
-print("PASS: Actual streamed AAC PCM envelope, full Foundation/Studio/Warm loops, rapid tails, master, stop and bounded buffer pool.")
+if m.get("all48Count") != 48 or len(m.get("all48Loops", {})) != 48 or not all(x.get("passed") is True for x in m["all48Loops"].values()):
+    raise SystemExit("Every one of the 48 packaged AAC loops must pass")
+if m.get("seamConditioningSeconds") != 0.015:
+    raise SystemExit("Unexpected loop seam edge duration")
+print("PASS: Actual streamed AAC PCM envelope, all 48 full source loops, rapid tails, master, stop, seam fidelity and bounded buffer pool.")
 print("Physical output and screen-locked playback are NOT covered by offline QA.")
 PY

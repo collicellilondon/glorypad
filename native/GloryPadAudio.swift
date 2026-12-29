@@ -68,6 +68,7 @@ private struct GainEnvelope {
 private final class PadVoice {
     static let chunkFrames: AVAudioFrameCount = 32768
     static let slotCount = 12
+    static let seamSeconds: Double = 0.015
     let id = UUID()
     let node = AVAudioPlayerNode()
     let mixer = AVAudioMixerNode()
@@ -84,6 +85,7 @@ private final class PadVoice {
     private(set) var refillCount = 0
     private let audit: Bool
     private var firstDigest: UInt64?
+    private var seamHead: [[Float]] = []
     private var lastLoopStart: AVAudioFramePosition = 0
     private(set) var exactHeadMatches = 0
     private(set) var exactBoundaryMatches = 0
@@ -136,6 +138,36 @@ private final class PadVoice {
         return max(lastRendered, position)
     }
 
+    // Preserve the original loop duration and every sample outside the
+    // final 15 ms. Blend only the tail with the reversed opening edge so
+    // its last frame equals the first frame exactly, without a silence
+    // dip, gain restart, extra sample, or trimming. Source assets stay
+    // untouched. A cosine envelope is C1-continuous at both ends.
+    private func smoothSeam(_ buffer: AVAudioPCMBuffer, sourceStart: AVAudioFramePosition) {
+        guard let channels = buffer.floatChannelData else { return }
+        let edge = max(2, Int(format.sampleRate * Self.seamSeconds))
+        let n = Int(buffer.frameLength)
+        let channelCount = Int(format.channelCount)
+        if sourceStart == 0 && seamHead.isEmpty && n >= edge {
+            seamHead = (0..<channelCount).map { channel in
+                Array(UnsafeBufferPointer(start: channels[channel], count: edge))
+            }
+        }
+        guard seamHead.count == channelCount, sourceStart + AVAudioFramePosition(n) > file.length-AVAudioFramePosition(edge) else { return }
+        let firstIndex = max(0, Int(file.length-AVAudioFramePosition(edge)-sourceStart))
+        for i in firstIndex..<n {
+            let remaining = Int(file.length - 1 - sourceStart - AVAudioFramePosition(i))
+            guard remaining >= 0 && remaining < edge else { continue }
+            let t = Double(edge-1-remaining)/Double(edge-1)
+            let weight = Float(0.5-0.5*cos(Double.pi*t))
+            for c in 0..<channelCount {
+                channels[c][i] = channels[c][i]*(1-weight) + seamHead[c][remaining]*weight
+            }
+        }
+    }
+
+    var seamCacheBytes: Int { seamHead.reduce(0) { $0 + $1.count * MemoryLayout<Float>.size } }
+
     private func reopenAtHead() throws {
         // A fresh AAC decoder starts with the exact same packet/priming
         // state as first playback. Opening it while seconds of PCM are
@@ -166,7 +198,8 @@ private final class PadVoice {
                 try reopenAtHead()
                 loopReads += 1
             }
-            var atHead = file.framePosition == 0
+            var sourceStart = file.framePosition
+            var atHead = sourceStart == 0
             let available = file.length - file.framePosition
             let count = AVAudioFrameCount(min(AVAudioFramePosition(Self.chunkFrames), available))
             guard count > 0 else { throw audioError("Unexpected empty packaged loop") }
@@ -175,6 +208,7 @@ private final class PadVoice {
             if buffer.frameLength == 0 {
                 if audit { mismatches += 1 }
                 atHead = true
+                sourceStart = 0
                 // Some decoders report EOF slightly before their estimated
                 // length. A wrapped read is safe; never queue empty PCM.
                 try reopenAtHead()
@@ -188,6 +222,7 @@ private final class PadVoice {
                     if value == original { exactHeadMatches += 1 } else { mismatches += 1 }
                 } else { firstDigest = value }
             }
+            smoothSeam(buffer, sourceStart: sourceStart)
             // Queue exact actual frameLength: the last partial chunk is not
             // padded, and the next queued chunk starts at PCM frame zero.
             // No gain reset or new player at the loop boundary.
@@ -229,6 +264,7 @@ private final class PadMixer {
     private var frameCursor: Int64 = 0
     private let maxVoices = 8
     private(set) var peakPCMBytes = 0
+    private(set) var peakSeamCacheBytes = 0
     private(set) var peakVoices = 0
     private(set) var peakQueuedSeconds: TimeInterval = 0
     var currentPCMBytes: Int { voices.reduce(0) { $0 + $1.pcmBytes } }
@@ -337,6 +373,7 @@ private final class PadMixer {
         voices.append(voice)
         peakVoices = max(peakVoices, voices.count)
         peakPCMBytes = max(peakPCMBytes, currentPCMBytes)
+        peakSeamCacheBytes = max(peakSeamCacheBytes, voices.reduce(0) { $0 + $1.seamCacheBytes })
         peakQueuedSeconds = max(peakQueuedSeconds, voice.queuedSeconds)
         voice.envelope.retarget(1, duration: fade, at: startedAt)
         advance(at: startedAt)
@@ -716,7 +753,7 @@ private enum PadOfflineQA {
         let graph = try PadMixer(offline: true, initialVolume: 0.75, at: 0)
         let id = try graph.play(url: url, fade: 0, at: graph.time)
         let duration = graph.currentDuration
-        guard duration > 100 && duration < 600 else { throw audioError("Unexpected long-bank loop duration") }
+        guard duration > 3 && duration < 600 else { throw audioError("Unexpected packaged loop duration") }
         let head = try graph.render(frames: frames(0.5))
         let sustainedMin = try renderSustained(graph, frames: max(0,frames(duration-0.25)-frames(graph.time)))
         let wrap = try graph.render(frames: frames(0.5))
@@ -735,7 +772,7 @@ private enum PadOfflineQA {
             "exactDecoderHeadMatches": graph.exactLoopHeadMatches, "exactDecoderBoundaryMatches": graph.exactLoopBoundaryMatches,
             "decoderAuditMismatches": graph.decoderAuditMismatches, "seamJump": seam.jump, "nearbyMaxSampleDelta": seam.neighborhood,
             "minimumQuarterSecondRMS": sustainedMin, "refilledChunks": refills,
-            "sourceWrapsQueued": loops, "peakPCMBufferBytes": bytes,
+            "sourceWrapsQueued": loops, "peakPCMBufferBytes": bytes, "peakSeamCacheBytes": graph.peakSeamCacheBytes,
             "peakSecondsQueued": graph.peakQueuedSeconds,
             "residentBytes": residentBytes() ?? 0
         ]
@@ -931,6 +968,37 @@ private enum PadOfflineQA {
             pressure.stop(fade: 0, at: pressure.time)
             pressure.engine.stop()
 
+            // Same production graph, every packaged note through its entire
+            // native sample timeline. No test substitutes or seek shortcuts.
+            trace("manual.all-48.fullLoops")
+            let bankNames = ["pads-foundations","pads-organic","pads-studio","pads-warm"]
+            var allMetrics: [String: Any] = [:]
+            var allPassed = true
+            var count = 0
+            guard let root = Bundle.main.resourceURL else { throw audioError("No bundle resource root") }
+            for bank in bankNames {
+                let folder = root.appendingPathComponent("public/assets/\(bank)", isDirectory: true)
+                let urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+                    .filter { $0.pathExtension.lowercased() == "m4a" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                if urls.count != 12 { allPassed = false }
+                for url in urls {
+                    let key = "\(bank)/\(url.lastPathComponent)"
+                    trace("manual.all-48.\(key)")
+                    let result = try longBankLoop(url)
+                    var metrics = result.metrics
+                    metrics["passed"] = result.passed
+                    allMetrics[key] = metrics
+                    count += 1
+                    if !result.passed { allPassed = false }
+                }
+            }
+            measures["all48Count"] = count
+            measures["all48Loops"] = allMetrics
+            measures["peakSeamCacheBytes"] = max(mixer.peakSeamCacheBytes, max(large.peakSeamCacheBytes, pressure.peakSeamCacheBytes))
+            measures["seamConditioningSeconds"] = PadVoice.seamSeconds
+            checks["all48StreamedLoops"] = allPassed && count == 48
+            checks["seamCacheBound"] = pressure.peakSeamCacheBytes <= 8*2*Int(48000*PadVoice.seamSeconds)*MemoryLayout<Float>.size &&
+                large.peakSeamCacheBytes <= 3*2*Int(48000*PadVoice.seamSeconds)*MemoryLayout<Float>.size
             measures["entryFadeSeconds"] = 2.0
             measures["crossfadeSeconds"] = 2.2
             measures["stopFadeSeconds"] = 1.5
@@ -940,7 +1008,7 @@ private enum PadOfflineQA {
         }
         let required = ["manualOffline","referenceAudible","entryPCM","actualLoopPCM",
                         "crossfadePCM","rapidTailsPreserved","rapidTailsReleased","masterPCM","stopPCM",
-                        "studioStreamLoop","warmStreamLoop","longBankRapid","longBankTailsReleased","poolBound"]
+                        "studioStreamLoop","warmStreamLoop","longBankRapid","longBankTailsReleased","poolBound","all48StreamedLoops","seamCacheBound"]
         trace("qa.finalize")
         let passed = failure == nil && required.allSatisfy { checks[$0] == true }
         let report: [String: Any] = [
