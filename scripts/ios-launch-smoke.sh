@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="${CM_BUILD_DIR:-$(pwd)}"
+OUT="$ROOT/build/ios-launch-diagnostics"
+DERIVED="$ROOT/build/ios-launch-derived"
+mkdir -p "$OUT"
+cd "$ROOT"
+if [[ -d ios/App/App.xcworkspace ]]; then
+    XC=(-workspace ios/App/App.xcworkspace)
+else
+    XC=(-project ios/App/App.xcodeproj)
+fi
+xcrun simctl list devices available -j > "$OUT/devices.json"
+DEVICE=$(python3 - "$OUT/devices.json" <<'PY'
+import json,sys
+data=json.load(open(sys.argv[1]))
+for runtime,devices in reversed(list(data["devices"].items())):
+    for d in devices:
+        if d.get("isAvailable", True) and d["name"].startswith("iPhone"):
+            print(d["udid"])
+            sys.exit(0)
+raise SystemExit("No available iPhone simulator")
+PY
+)
+echo "Using iPhone simulator $DEVICE"
+xcodebuild "${XC[@]}" -scheme App -configuration Release -destination "id=$DEVICE" -derivedDataPath "$DERIVED" CODE_SIGNING_ALLOWED=NO build > "$OUT/xcodebuild.log" 2>&1 || { tail -n 120 "$OUT/xcodebuild.log"; exit 1; }
+APP=$(find "$DERIVED/Build/Products/Release-iphonesimulator" -maxdepth 1 -name '*.app' -print -quit)
+test -n "$APP"
+echo "Simulator application: $APP"
+xcrun simctl boot "$DEVICE" || true
+xcrun simctl bootstatus "$DEVICE" -b
+xcrun simctl install "$DEVICE" "$APP"
+/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+LAUNCH=$(xcrun simctl launch --terminate-running-process "$DEVICE" "$BUNDLE_ID") || { echo "Simulator launch failed"; exit 1; }
+echo "$LAUNCH" | tee "$OUT/launch.txt"
+PID=$(echo "$LAUNCH" | awk '{print $NF}')
+if [[ ! "$PID" =~ ^[0-9]+$ ]]; then echo "No launch PID returned"; exit 1; fi
+for t in 1 2 3; do
+    sleep 5
+    if ! kill -0 "$PID" 2>/dev/null; then
+        echo "App process $PID exited within $((t * 5)) seconds."
+        xcrun simctl spawn "$DEVICE" log show --last 2m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/runtime.log" 2>&1 || true
+        tail -n 100 "$OUT/runtime.log"
+        exit 1
+    fi
+done
+xcrun simctl io "$DEVICE" screenshot "$OUT/launch.png"
+xcrun simctl spawn "$DEVICE" log show --last 2m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/runtime.log" 2>&1 || true
+echo "PASS: GloryPad stayed alive for 15 seconds after native simulator launch."
+xcrun simctl terminate "$DEVICE" "$BUNDLE_ID" || true
