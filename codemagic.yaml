@@ -1,8 +1,8 @@
 workflows:
   ios-offline-audio-diagnostics:
-    name: GloryPad 1.1 build 5 Offline PCM QA (no upload)
+    name: GloryPad 1.1 build 5 Streamed PCM QA (no upload)
     instance_type: mac_mini_m2
-    max_build_duration: 25
+    max_build_duration: 30
     environment:
       xcode: latest
       node: latest
@@ -13,6 +13,9 @@ workflows:
         MARKETING_VERSION: "1.1"
         BUILD_NUMBER: "5"
         IOS_DEPLOYMENT_TARGET: "15.0"
+    cache:
+      cache_paths:
+        - $HOME/.npm
     scripts:
       - name: Install and validate web code
         script: npm ci && npm run lint && npm test && npm run build && node tests/pad-assets.test.cjs

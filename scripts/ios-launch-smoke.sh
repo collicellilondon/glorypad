@@ -110,9 +110,9 @@ QA_LAUNCH=$(xcrun simctl launch --terminate-running-process "$DEVICE" "$BUNDLE_I
 echo "$QA_LAUNCH" | tee "$OUT/offline-launch.txt"
 QA_PID=$(echo "$QA_LAUNCH" | awk '{print $NF}')
 if [[ ! "$QA_PID" =~ ^[0-9]+$ ]]; then echo "No offline QA PID returned"; exit 1; fi
-# Allow up to 90 seconds for local AAC decoding plus an actual full loop
+# Allow up to 150 seconds for local AAC decoding plus an actual full loop
 # rendered to PCM. A missing report can never pass the build.
-for try in {1..30}; do
+for try in {1..50}; do
     [[ -s "$QA_REPORT" ]] && break
     kill -0 "$QA_PID" 2>/dev/null || break
     sleep 3
@@ -139,15 +139,18 @@ report=json.load(open(sys.argv[1]))
 required={
     "manualOffline", "referenceAudible", "entryPCM", "actualLoopPCM",
     "crossfadePCM", "rapidTailsPreserved", "rapidTailsReleased",
-    "masterPCM", "stopPCM"
+    "masterPCM", "stopPCM", "studioStreamLoop", "warmStreamLoop",
+    "longBankRapid", "longBankTailsReleased", "poolBound"
 }
 print(json.dumps(report, indent=2, ensure_ascii=False))
 checks=report.get("checks", {})
-if report.get("schema") != 2 or report.get("mode") != "offline-manual-rendering" or report.get("passed") is not True or any(checks.get(k) is not True for k in required):
+if report.get("schema") != 3 or report.get("mode") != "offline-manual-rendering-streamed" or report.get("passed") is not True or any(checks.get(k) is not True for k in required):
     raise SystemExit("Offline native AVAudioEngine PCM QA failed")
 m=report.get("measurements", {})
 if (m.get("entryFadeSeconds"),m.get("crossfadeSeconds"),m.get("stopFadeSeconds"),m.get("controlIntervalSeconds")) != (2.0,2.2,1.5,0.01):
     raise SystemExit("Unexpected offline fade timings")
-print("PASS: Actual packaged PCM envelope, full loop, crossfade, rapid tails, master and stop.")
+if m.get("peakPCMBufferBytes", 999999999) > m.get("pcmPoolHardLimitBytes", 0):
+    raise SystemExit("PCM buffer pool exceeded bounded allocation")
+print("PASS: Actual streamed AAC PCM envelope, full Foundation/Studio/Warm loops, rapid tails, master, stop and bounded buffer pool.")
 print("Physical output and screen-locked playback are NOT covered by offline QA.")
 PY

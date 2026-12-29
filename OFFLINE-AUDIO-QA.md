@@ -6,14 +6,21 @@ App Store Connect integration or TestFlight upload. Keep the working build 4.
 
 ## Audio backend
 The production Capacitor plugin uses an AVAudioEngine graph on a serial worker.
-Each voice decodes an existing packaged AAC buffer, schedules it with .loops,
-and routes through a dedicated AVAudioMixerNode. No new audio is generated.
-A common smooth gain-envelope function drives each voice and master gain.
-Native control updates every 10 ms; the engine repeats PCM without a timer.
-Entry 2s, crossfade 2.2s, stop 1.5s; rapid normal three-note changes retain
-older tails until their own fade ends. Combined voice gain is capped to reduce
-clipping. Playback-session category and background-audio entitlement stay active
-when playing. The JS watchdog and fixed-volume web fallback remain intact.
+Each voice opens an existing packaged AAC and decodes a bounded 12-slot
+PCM streaming ring. Each slot is 32768 frames; at 44.1 kHz stereo Float32
+that is 3 MiB per voice and about nine seconds of native queued audio.
+There are at most eight voices (24 MiB exact PCM pool cap, excluding engine
+and decoder overhead). The native worker refills using the actual
+AVAudioPlayerNode player timeline, never reusing a buffer until the render
+position has passed its end. At EOF a fresh AAC decoder starts the existing
+loop at PCM frame zero, no gap padding or gain reset. No new audio is
+generated. The common smooth gain-envelope function drives each voice and
+master gain, updated every 10 ms. Entry 2s, crossfade 2.2s, stop 1.5s;
+normal rapid three-note changes retain tails until their original deadline.
+Under extreme tapping, the quietest retiring voice fades over 120ms before
+the next note is admitted; never an abrupt slot eviction. Combined voice
+gain is capped to avoid excess overlap. Playback-session category and
+background-audio entitlement stay active when playing. The JS watchdog and fixed-volume web fallback remain intact.
 
 ## Hardware-free simulator gate
 1. Compile the ordinary app for simulator, launch normally for 15 seconds,
@@ -22,18 +29,21 @@ when playing. The JS watchdog and fixed-volume web fallback remain intact.
    root controller is an offline validation screen, not WKWebView or the
    native realtime plugin. It creates no AVAudioSession or output-device route.
 3. The same PadMixer, AVAudioPlayerNodes, per-voice mixers, existing AAC
-   buffers and envelope control function run in AVAudioEngine manual offline
+   buffers streaming ring/refill method and envelope control function run in AVAudioEngine manual offline
    rendering mode. This mode is established before starting the engine and is
    asserted again before every render. Apple documents that manual rendering
    has no connected audio device.
 4. Render actual stereo PCM versus a same-source reference for entry/stop,
-   through an actual full C loop boundary, crossfade to E, rapid E/C/G tails,
-   master volume and stop silence. Missing reports and any failed check fail
-   CI. Report schema 2, mode offline-manual-rendering. Capture progress
+   through full Foundation C, Studio C and Warm C cycle boundaries, comparing
+   rendered head/wrap samples, monitoring minimum quarter-second RMS throughout
+   each cycle, crossfade to E, rapid E/C/G and Warm/Warm/Studio tails, master
+   volume and stop silence. Stress 12 rapid selections, measure exact PCM pool
+   bytes and process resident memory; verify no abrupt recycling. Missing reports and any failed check fail
+   CI. Report schema 3, mode offline-manual-rendering-streamed. Capture progress
    and stack sample if necessary.
 
 The user's existing assets are not modified; build process still prepares all
-48 AAC loops from their supplied originals. QA uses the existing C/E/G loops.
+48 AAC loops from their supplied originals. QA uses existing Foundation C/E/G, Studio C/G and Warm C/E loops.
 Do not treat offline output as proof that real iOS audio plays or stays active
 when locked.
 

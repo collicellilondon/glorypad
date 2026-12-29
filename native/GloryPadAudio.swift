@@ -1,5 +1,6 @@
 // Shared native AVAudioEngine mixer for the device and hardware-free PCM QA.
 import Foundation
+import Darwin
 import UIKit
 import AVFoundation
 import Capacitor
@@ -61,23 +62,125 @@ private struct GainEnvelope {
     }
 }
 
+// A fixed-size native PCM ring. Only the local AAC reader decodes chunks;
+// the entire file is never loaded into memory. Queue replenishment uses
+// the actual native player timeline, on the same serial worker in both modes.
 private final class PadVoice {
+    static let chunkFrames: AVAudioFrameCount = 32768
+    static let slotCount = 12
     let id = UUID()
     let node = AVAudioPlayerNode()
     let mixer = AVAudioMixerNode()
-    let buffer: AVAudioPCMBuffer
+    let url: URL
+    private var file: AVAudioFile
+    let slots: [AVAudioPCMBuffer]
+    private var free: [AVAudioPCMBuffer]
+    private var queued: [(buffer: AVAudioPCMBuffer, endFrame: AVAudioFramePosition)] = []
+    private var scheduledFrames: AVAudioFramePosition = 0
+    private var lastRendered: AVAudioFramePosition = 0
     var envelope: GainEnvelope
     var retiring = false
+    private(set) var loopReads = 0
+    private(set) var refillCount = 0
 
-    init(buffer: AVAudioPCMBuffer, at time: TimeInterval) {
-        self.buffer = buffer
+    init(url: URL, at time: TimeInterval) throws {
+        let reader = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        guard reader.length > 0, reader.processingFormat.channelCount > 0,
+              reader.processingFormat.channelCount <= 2 else { throw audioError("Invalid packaged PCM format") }
+        self.url = url
+        file = reader
+        var pool: [AVAudioPCMBuffer] = []
+        pool.reserveCapacity(Self.slotCount)
+        for _ in 0..<Self.slotCount {
+            guard let b = AVAudioPCMBuffer(pcmFormat: reader.processingFormat, frameCapacity: Self.chunkFrames) else {
+                throw audioError("Cannot allocate streaming PCM slot")
+            }
+            pool.append(b)
+        }
+        slots = pool
+        free = pool
         envelope = GainEnvelope(0, at: time)
+    }
+
+    var format: AVAudioFormat { file.processingFormat }
+    var duration: TimeInterval { Double(file.length) / format.sampleRate }
+    var pcmBytes: Int { slots.count * Int(Self.chunkFrames) * Int(format.channelCount) * MemoryLayout<Float>.size }
+    var queuedSeconds: TimeInterval { Double(max(0, scheduledFrames-lastRendered)) / format.sampleRate }
+
+    private func renderedFramePosition() -> AVAudioFramePosition {
+        guard let nodeTime = node.lastRenderTime,
+              let playerTime = node.playerTime(forNodeTime: nodeTime),
+              playerTime.isSampleTimeValid, playerTime.sampleRate > 0 else { return lastRendered }
+        let position = max(0, AVAudioFramePosition(Double(playerTime.sampleTime) * format.sampleRate / playerTime.sampleRate))
+        return max(lastRendered, position)
+    }
+
+    private func reopenAtHead() throws {
+        // A fresh AAC decoder starts with the exact same packet/priming
+        // state as first playback. Opening it while seconds of PCM are
+        // already queued avoids seek-state artifacts at a loop boundary.
+        let next = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        guard next.length == file.length, next.processingFormat.sampleRate == file.processingFormat.sampleRate,
+              next.processingFormat.channelCount == file.processingFormat.channelCount,
+              next.processingFormat.commonFormat == file.processingFormat.commonFormat else {
+            throw audioError("Packaged loop format changed during reopen")
+        }
+        file = next
+    }
+
+    func refill() throws {
+        lastRendered = renderedFramePosition()
+        // A buffer is reused only once native rendering is past its final
+        // sample, with a small conservative guard. This avoids changing data
+        // still referenced by the audio render thread.
+        while let first = queued.first, first.endFrame + 256 <= lastRendered {
+            free.append(queued.removeFirst().buffer)
+        }
+        while let buffer = free.popLast() {
+            if file.framePosition >= file.length {
+                try reopenAtHead()
+                loopReads += 1
+            }
+            let available = file.length - file.framePosition
+            let count = AVAudioFrameCount(min(AVAudioFramePosition(Self.chunkFrames), available))
+            guard count > 0 else { throw audioError("Unexpected empty packaged loop") }
+            buffer.frameLength = 0
+            try file.read(into: buffer, frameCount: count)
+            if buffer.frameLength == 0 {
+                // Some decoders report EOF slightly before their estimated
+                // length. A wrapped read is safe; never queue empty PCM.
+                try reopenAtHead()
+                loopReads += 1
+                try file.read(into: buffer, frameCount: AVAudioFrameCount(min(AVAudioFramePosition(Self.chunkFrames), file.length)))
+            }
+            guard buffer.frameLength > 0 else { throw audioError("AAC stream returned no frames") }
+            // Queue exact actual frameLength: the last partial chunk is not
+            // padded, and the next queued chunk starts at PCM frame zero.
+            // No gain reset or new player at the loop boundary.
+            node.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+            scheduledFrames += AVAudioFramePosition(buffer.frameLength)
+            queued.append((buffer, scheduledFrames))
+            refillCount += 1
+        }
+    }
+
+    func restart() throws {
+        node.stop()
+        scheduledFrames = 0
+        lastRendered = 0
+        queued.removeAll(keepingCapacity: true)
+        free = slots
+        try reopenAtHead()
+        try refill()
+        node.play()
     }
 }
 
 // All graph edits and envelope updates run on one serial control queue. In
-// normal use the CoreAudio graph loops sample buffers independently of this
-// queue. In QA the SAME nodes and update function render to PCM (no hardware).
+// normal use the native CoreAudio graph plays a fixed ring of PCM already
+// queued several seconds ahead; the native worker replenishes it from the
+// packaged AAC at actual player time. QA uses the identical ring and graph
+// in offline manual rendering mode (no physical output hardware).
 private final class PadMixer {
     static let outputRate: Double = 44100
     static let maxRenderFrames: AVAudioFrameCount = 441 // 10 ms
@@ -88,8 +191,14 @@ private final class PadMixer {
     private var active: PadVoice?
     private var master: GainEnvelope
     private var frameCursor: Int64 = 0
-    private var cache: [(URL, AVAudioPCMBuffer)] = []
     private let maxVoices = 8
+    private(set) var peakPCMBytes = 0
+    private(set) var peakVoices = 0
+    private(set) var peakQueuedSeconds: TimeInterval = 0
+    var currentPCMBytes: Int { voices.reduce(0) { $0 + $1.pcmBytes } }
+    var streamRefills: Int { active?.refillCount ?? 0 }
+    var sourceLoopReads: Int { active?.loopReads ?? 0 }
+    var activeSourceRate: Double { active?.format.sampleRate ?? 0 }
 
     init(offline: Bool, initialVolume: Float, at time: TimeInterval) throws {
         self.offline = offline
@@ -118,8 +227,7 @@ private final class PadMixer {
     var time: TimeInterval { Double(frameCursor) / Self.outputRate }
     var isManual: Bool { engine.isInManualRenderingMode }
     var currentDuration: TimeInterval {
-        guard let buffer = active?.buffer else { return 0 }
-        return Double(buffer.frameLength) / buffer.format.sampleRate
+        return active?.duration ?? 0
     }
     var voiceCount: Int { voices.count }
     var hasNotes: Bool { !voices.isEmpty }
@@ -129,25 +237,6 @@ private final class PadMixer {
     func hasVoice(_ id: UUID) -> Bool { voices.contains { $0.id == id } }
     func gain(for id: UUID, at time: TimeInterval) -> Float {
         voices.first { $0.id == id }?.envelope.value(at: time) ?? 0
-    }
-
-    private func loadBuffer(_ url: URL) throws -> AVAudioPCMBuffer {
-        if let i = cache.firstIndex(where: { $0.0 == url }) {
-            let item = cache.remove(at: i)
-            cache.append(item)
-            return item.1
-        }
-        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
-        guard file.length > 0, file.length <= Int64(UInt32.max),
-              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
-                                            frameCapacity: AVAudioFrameCount(file.length)) else {
-            throw audioError("Packaged pad could not be decoded")
-        }
-        try file.read(into: buffer)
-        guard buffer.frameLength > 0 else { throw audioError("Empty decoded pad") }
-        cache.append((url, buffer))
-        if cache.count > 2 { cache.removeFirst() }
-        return buffer
     }
 
     private func ensureRunning() throws {
@@ -161,29 +250,39 @@ private final class PadMixer {
         if !engine.isRunning { try engine.start() }
     }
 
+    // If exaggerated tapping exhausts the fixed pool, accelerate only the
+    // quietest already-fading tail over 120 ms. The next note waits for
+    // that slot instead of cutting any currently sounding tail abruptly.
+    func reserveSlot(at time: TimeInterval) -> TimeInterval {
+        advance(at: time)
+        guard voices.count >= maxVoices,
+              let quietest = voices.filter({ $0.retiring }).min(by: {
+                  $0.envelope.value(at: time) < $1.envelope.value(at: time)
+              }) else { return 0 }
+        if quietest.envelope.end > time + 0.12 {
+            quietest.envelope.retarget(0, duration: 0.12, at: time)
+        }
+        return max(0.01, quietest.envelope.end - time + 0.015)
+    }
+
     @discardableResult
     func play(url: URL, fade: TimeInterval, at time: TimeInterval) throws -> UUID {
-        let buffer = try loadBuffer(url)
         // Reclaim ended voices before attaching a new node.
         let beforeStart = offline ? time : ProcessInfo.processInfo.systemUptime
         advance(at: beforeStart)
-        if voices.count >= maxVoices {
-            // Extreme tapping: prefer the quietest retiring voice; normal
-            // C/E/G switches retain every tail until its original deadline.
-            if let quietest = voices.filter({ $0.retiring }).min(by: {
-                $0.envelope.value(at: beforeStart) < $1.envelope.value(at: beforeStart)
-            }) {
-                release(quietest)
-            } else { throw audioError("Too many simultaneous pads") }
+        guard voices.count < maxVoices else {
+            throw audioError("PCM voice pool awaits a fading slot")
         }
-        let voice = PadVoice(buffer: buffer, at: beforeStart)
+        let voice = try PadVoice(url: url, at: beforeStart)
         engine.attach(voice.node)
         engine.attach(voice.mixer)
-        engine.connect(voice.node, to: voice.mixer, format: buffer.format)
-        engine.connect(voice.mixer, to: engine.mainMixerNode, format: buffer.format)
+        engine.connect(voice.node, to: voice.mixer, format: voice.format)
+        engine.connect(voice.mixer, to: engine.mainMixerNode, format: voice.format)
         voice.mixer.outputVolume = 0
-        voice.node.scheduleBuffer(buffer, at: nil, options: [.loops], completionHandler: nil)
-        do { try ensureRunning() } catch {
+        do {
+            try voice.refill() // queue the fixed PCM ring before starting.
+            try ensureRunning()
+        } catch {
             engine.detach(voice.node)
             engine.detach(voice.mixer)
             throw error
@@ -197,6 +296,9 @@ private final class PadMixer {
         }
         active = voice
         voices.append(voice)
+        peakVoices = max(peakVoices, voices.count)
+        peakPCMBytes = max(peakPCMBytes, currentPCMBytes)
+        peakQueuedSeconds = max(peakQueuedSeconds, voice.queuedSeconds)
         voice.envelope.retarget(1, duration: fade, at: startedAt)
         advance(at: startedAt)
         voice.node.play()
@@ -226,6 +328,15 @@ private final class PadMixer {
         for voice in complete { release(voice) }
     }
 
+    // This identical refill path is called by both the realtime control
+    // worker and the manual-rendering sample clock.
+    func serviceStreams() throws {
+        for voice in voices {
+            try voice.refill()
+            peakQueuedSeconds = max(peakQueuedSeconds, voice.queuedSeconds)
+        }
+    }
+
     func setMaster(_ volume: Float, duration: TimeInterval, at time: TimeInterval) {
         let value = max(0, min(1, volume))
         if master.target != value { master.retarget(value, duration: duration, at: time) }
@@ -252,11 +363,10 @@ private final class PadMixer {
         try ensureRunning()
         for voice in voices where !voice.node.isPlaying {
             // A media-services interruption may unschedule the node; restore
-            // its existing packaged loop rather than letting it play silence.
-            voice.node.stop()
-            voice.node.scheduleBuffer(voice.buffer, at: nil, options: [.loops], completionHandler: nil)
-            voice.node.play()
+            // its streaming ring using only the same packaged AAC.
+            try voice.restart()
         }
+        try serviceStreams()
     }
 
     // Read actual PCM from the shared graph. No AVAudioSession call and
@@ -277,6 +387,7 @@ private final class PadMixer {
         var retry = 0
         while remaining > 0 {
             advance(at: time)
+            try serviceStreams()
             let requested = AVAudioFrameCount(min(remaining, Int(Self.maxRenderFrames)))
             let status = try engine.renderOffline(requested, to: output)
             if status == .cannotDoInCurrentContext {
@@ -300,6 +411,7 @@ private final class PadMixer {
             remaining -= n
         }
         advance(at: time)
+        try serviceStreams()
         return samples
     }
 }
@@ -353,6 +465,12 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
             self.mixer?.advance(at: self.now)
+            do { try self.mixer?.serviceStreams() } catch {
+                // A damaged source never causes an infinite queue or duplicate
+                // voice; stop it, and let the existing recovery request retry.
+                NSLog("GloryPad audio stream failure: %@", error.localizedDescription)
+                self.mixer?.stop(fade: 0.15, at: self.now)
+            }
             if self.mixer?.hasNotes != true {
                 self.mixer?.stopEngineIfIdle()
                 self.timer?.cancel()
@@ -386,6 +504,32 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         startTimer()
     }
 
+    private func startRequest(_ call: CAPPluginCall, request: Int, url: URL, fade: TimeInterval) {
+        guard request == epoch else { call.resolve(); return }
+        do {
+            if mixer?.isRunning != true { try configurePlaybackSession() }
+            if mixer == nil {
+                mixer = try PadMixer(offline: false, initialVolume: targetVolume, at: now)
+            }
+            guard let mixer = mixer else { throw audioError("Mixer unavailable") }
+            let delay = mixer.reserveSlot(at: now)
+            if delay > 0 {
+                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self = self else { call.resolve(); return }
+                    self.startRequest(call, request: request, url: url, fade: fade)
+                }
+                return
+            }
+            mixer.setMaster(targetVolume, duration: 0.12, at: now)
+            _ = try mixer.play(url: url, fade: fade, at: now)
+            interrupted = false
+            startTimer()
+            call.resolve()
+        } catch {
+            call.reject("Native pad audio unavailable", nil, error)
+        }
+    }
+
     @objc func playPad(_ call: CAPPluginCall) {
         queue.async {
             guard let request = call.getInt("epoch"), request >= self.epoch else { call.resolve(); return }
@@ -394,25 +538,9 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 call.reject("Packaged pad unavailable")
                 return
             }
-            do {
-                let volume = Float(max(0, min(1, call.getDouble("volume") ?? 0.75)))
-                let fade = max(0, min(3, (call.getDouble("fadeMs") ?? 2000) / 1000))
-                self.targetVolume = volume
-                if self.mixer?.isRunning != true { try self.configurePlaybackSession() }
-                if self.mixer == nil {
-                    self.mixer = try PadMixer(offline: false, initialVolume: volume, at: self.now)
-                }
-                guard let mixer = self.mixer else { throw audioError("Mixer unavailable") }
-                mixer.setMaster(volume, duration: 0.12, at: self.now)
-                // A native worker starts only after a real pad request on the
-                // normal UI. The simulator-only offline screen never creates it.
-                _ = try mixer.play(url: url, fade: fade, at: self.now)
-                self.interrupted = false
-                self.startTimer()
-                call.resolve()
-            } catch {
-                call.reject("Native pad audio unavailable", nil, error)
-            }
+            self.targetVolume = Float(max(0, min(1, call.getDouble("volume") ?? 0.75)))
+            let fade = max(0, min(3, (call.getDouble("fadeMs") ?? 2000) / 1000))
+            self.startRequest(call, request: request, url: url, fade: fade)
         }
     }
 
@@ -485,6 +613,79 @@ private enum PadOfflineQA {
         rms(actual, start, end) / max(rms(reference, start, end), 1e-9)
     }
 
+    static func relativePCMError(_ actual: [Float], at actualTime: Double,
+                                 _ reference: [Float], at referenceTime: Double,
+                                 duration: Double) -> Double {
+        let a = frames(actualTime) * 2
+        let b = frames(referenceTime) * 2
+        let count = min(frames(duration)*2, min(actual.count-a, reference.count-b))
+        guard count > 0 else { return 999 }
+        var error: Double = 0
+        var signal: Double = 0
+        for i in 0..<count {
+            let ref = Double(reference[b+i])
+            let delta = Double(actual[a+i]) - ref
+            error += delta * delta
+            signal += ref * ref
+        }
+        return sqrt(error / max(signal, 1e-18))
+    }
+
+    static func residentBytes() -> UInt64? {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS ? UInt64(info.resident_size) : nil
+    }
+
+    static func renderSustained(_ graph: PadMixer, frames count: Int) throws -> Double {
+        var remaining = count
+        var minimum: Double = 1
+        while remaining > 0 {
+            let block = min(remaining, frames(0.25))
+            let pcm = try graph.render(frames: block)
+            let duration = Double(block) / sampleRate
+            // Short final fragment is intentionally excluded from window RMS.
+            if duration >= 0.1 { minimum = min(minimum, rms(pcm,0,duration)) }
+            remaining -= block
+        }
+        return minimum
+    }
+
+    static func longBankLoop(_ url: URL) throws -> (passed: Bool, metrics: [String: Any]) {
+        let graph = try PadMixer(offline: true, initialVolume: 0.75, at: 0)
+        let id = try graph.play(url: url, fade: 0, at: graph.time)
+        let duration = graph.currentDuration
+        guard duration > 100 && duration < 600 else { throw audioError("Unexpected long-bank loop duration") }
+        let head = try graph.render(frames: frames(0.5))
+        let sustainedMin = try renderSustained(graph, frames: max(0,frames(duration-0.25)-frames(graph.time)))
+        let wrap = try graph.render(frames: frames(0.5))
+        let err = relativePCMError(wrap, at: 0.25, head, at: 0, duration: 0.2)
+        let before = rms(wrap,0.03,0.22), after = rms(wrap,0.28,0.47)
+        let initial = rms(head,0.03,0.22)
+        let refills = graph.streamRefills
+        let loops = graph.sourceLoopReads
+        let bytes = graph.peakPCMBytes
+        let payload: [String: Any] = [
+            "durationSeconds": duration, "sampleRate": graph.activeSourceRate,
+            "headRMS": initial, "beforeWrapRMS": before, "afterWrapRMS": after,
+            "normalizedSampleError": err, "minimumQuarterSecondRMS": sustainedMin, "refilledChunks": refills,
+            "sourceWrapsQueued": loops, "peakPCMBufferBytes": bytes,
+            "peakSecondsQueued": graph.peakQueuedSeconds,
+            "residentBytes": residentBytes() ?? 0
+        ]
+        let passed = graph.isManual && graph.activeID == id && graph.voiceCount == 1 &&
+            before > 1e-5 && after > 1e-5 && abs(after/max(initial,1e-9)-1) < 0.03 &&
+            err < (graph.activeSourceRate == sampleRate ? 1e-5 : 0.015) && sustainedMin > 1e-5 && refills > PadVoice.slotCount && loops >= 1 && bytes <= 3*1024*1024
+        graph.stop(fade: 0, at: graph.time)
+        graph.engine.stop()
+        return (passed,payload)
+    }
+
     static func trace(_ stage: String) {
         NSLog("GloryPad offline QA: %@", stage)
         if let folder = try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true) {
@@ -499,10 +700,15 @@ private enum PadOfflineQA {
         var checks: [String: Bool] = [:]
         var measures: [String: Any] = [:]
         var failure: String?
+        if let start = residentBytes() { measures["residentBytesAtStart"] = start }
         do {
             guard let c = padURL("assets/pads-foundations/C.m4a"),
                   let e = padURL("assets/pads-foundations/E.m4a"),
-                  let g = padURL("assets/pads-foundations/G.m4a") else {
+                  let g = padURL("assets/pads-foundations/G.m4a"),
+                  let warmC = padURL("assets/pads-warm/C.m4a"),
+                  let warmE = padURL("assets/pads-warm/E.m4a"),
+                  let studioC = padURL("assets/pads-studio/C.m4a"),
+                  let studioG = padURL("assets/pads-studio/G.m4a") else {
                 throw audioError("Packaged C/E/G AAC files unavailable")
             }
             // Reference is the original packaged C loop rendered by the SAME
@@ -535,7 +741,8 @@ private enum PadOfflineQA {
             // both sides; compare post-wrap level to original C head.
             trace("manual.loop")
             let untilBoundary = max(0, frames(duration - 0.25) - frames(mixer.time))
-            _ = try mixer.render(frames: untilBoundary, capture: false)
+            let foundationMin = try renderSustained(mixer, frames: untilBoundary)
+            measures["foundationMinimumQuarterSecondRMS"] = foundationMin
             let wrap = try mixer.render(frames: frames(0.5))
             let wrapBefore = rms(wrap, 0.02, 0.20)
             let wrapAfter = rms(wrap, 0.30, 0.48)
@@ -543,7 +750,12 @@ private enum PadOfflineQA {
             measures["loopPCMBefore"] = wrapBefore
             measures["loopPCMAfter"] = wrapAfter
             measures["loopHeadPCM"] = head
-            checks["actualLoopPCM"] = wrapBefore > 1e-5 && wrapAfter > 1e-5 &&
+            let sampleError = relativePCMError(wrap, at: 0.25, reference, at: 0, duration: 0.2)
+            measures["foundationLoopNormalizedSampleError"] = sampleError
+            measures["foundationRefilledChunks"] = mixer.streamRefills
+            measures["foundationSourceWrapsQueued"] = mixer.sourceLoopReads
+            checks["actualLoopPCM"] = sampleError < (mixer.activeSourceRate == sampleRate ? 1e-5 : 0.015) && foundationMin > 1e-5 && mixer.streamRefills > PadVoice.slotCount &&
+                mixer.sourceLoopReads >= 1 && wrapBefore > 1e-5 && wrapAfter > 1e-5 &&
                 wrapAfter / max(head, 1e-9) > 0.55 && wrapAfter / max(head, 1e-9) < 1.6 &&
                 mixer.activeID == first && mixer.voiceCount == 1 && mixer.gain(for: first, at: mixer.time) > 0.99
 
@@ -595,6 +807,61 @@ private enum PadOfflineQA {
                 stopMiddle > 0.25 && stopMiddle < 0.75 &&
                 stopEnd < 1e-6 && mixer.voiceCount == 0
 
+            trace("manual.studio.fullLoop")
+            let studio = try longBankLoop(studioC)
+            measures["studioLoop"] = studio.metrics
+            checks["studioStreamLoop"] = studio.passed
+            trace("manual.warm.fullLoop")
+            let warm = try longBankLoop(warmC)
+            measures["warmLoop"] = warm.metrics
+            checks["warmStreamLoop"] = warm.passed
+
+            // Three large-source tails use fixed small rings, not whole-file PCM.
+            trace("manual.long-bank.rapid")
+            let large = try PadMixer(offline: true, initialVolume: 0.75, at: 0)
+            let l1 = try large.play(url: warmC, fade: 2, at: large.time)
+            _ = try large.render(frames: frames(2.1), capture: false)
+            let l2 = try large.play(url: warmE, fade: 2.2, at: large.time)
+            _ = try large.render(frames: frames(0.35), capture: false)
+            let l3 = try large.play(url: studioG, fade: 2.2, at: large.time)
+            let longRapid = try large.render(frames: frames(0.2))
+            checks["longBankRapid"] = large.voiceCount == 3 && large.activeID == l3 &&
+                large.hasVoice(l1) && large.hasVoice(l2) && rms(longRapid,0.02,0.18) > 1e-5
+            let longRapidEnd = try large.render(frames: frames(2.3))
+            checks["longBankTailsReleased"] = large.voiceCount == 1 && large.activeID == l3 &&
+                rms(longRapidEnd,2.0,2.28) > 1e-5
+            measures["threeLongVoicePCMBytes"] = large.peakPCMBytes
+            measures["threeLongVoiceResidentBytes"] = residentBytes() ?? 0
+            large.stop(fade: 0, at: large.time)
+            large.engine.stop()
+
+            trace("manual.pool-pressure")
+            let pressure = try PadMixer(offline: true, initialVolume: 0.75, at: 0)
+            var deferred = 0
+            for i in 0..<12 {
+                let wait = pressure.reserveSlot(at: pressure.time)
+                if wait > 0 {
+                    deferred += 1
+                    _ = try pressure.render(frames: frames(wait + 0.01), capture: false)
+                }
+                let source = [c,e,g][i % 3]
+                _ = try pressure.play(url: source, fade: 2.2, at: pressure.time)
+                _ = try pressure.render(frames: frames(0.04), capture: false)
+            }
+            let pressurePCM = try pressure.render(frames: frames(2.45))
+            measures["poolDeferrals"] = deferred
+            measures["peakVoiceCount"] = pressure.peakVoices
+            measures["peakPCMBufferBytes"] = max(mixer.peakPCMBytes, max(large.peakPCMBytes, pressure.peakPCMBytes))
+            measures["pcmPoolHardLimitBytes"] = 8*PadVoice.slotCount*Int(PadVoice.chunkFrames)*2*MemoryLayout<Float>.size
+            measures["peakQueuedAudioSeconds"] = max(mixer.peakQueuedSeconds, max(large.peakQueuedSeconds,pressure.peakQueuedSeconds))
+            measures["residentBytesAfterPressure"] = residentBytes() ?? 0
+            checks["poolBound"] = pressure.peakVoices <= 8 && deferred > 0 &&
+                pressure.peakQueuedSeconds > 5 && pressure.peakQueuedSeconds < 13 &&
+                pressure.peakPCMBytes <= 24*1024*1024 && large.peakPCMBytes <= 9*1024*1024 &&
+                pressure.voiceCount == 1 && rms(pressurePCM,2.1,2.4) > 1e-5
+            pressure.stop(fade: 0, at: pressure.time)
+            pressure.engine.stop()
+
             measures["entryFadeSeconds"] = 2.0
             measures["crossfadeSeconds"] = 2.2
             measures["stopFadeSeconds"] = 1.5
@@ -603,11 +870,12 @@ private enum PadOfflineQA {
             failure = error.localizedDescription
         }
         let required = ["manualOffline","referenceAudible","entryPCM","actualLoopPCM",
-                        "crossfadePCM","rapidTailsPreserved","rapidTailsReleased","masterPCM","stopPCM"]
+                        "crossfadePCM","rapidTailsPreserved","rapidTailsReleased","masterPCM","stopPCM",
+                        "studioStreamLoop","warmStreamLoop","longBankRapid","longBankTailsReleased","poolBound"]
         trace("qa.finalize")
         let passed = failure == nil && required.allSatisfy { checks[$0] == true }
         let report: [String: Any] = [
-            "schema": 2, "mode": "offline-manual-rendering", "passed": passed,
+            "schema": 3, "mode": "offline-manual-rendering-streamed", "passed": passed,
             "checks": checks, "measurements": measures,
             "note": "Measured PCM is from the production mixer graph in manual mode; no output device or AVAudioSession was activated. Physical audio/background is not verified.",
             "error": failure ?? ""
