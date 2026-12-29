@@ -31,7 +31,10 @@ xcrun simctl boot "$DEVICE" || true
 xcrun simctl bootstatus "$DEVICE" -b
 xcrun simctl install "$DEVICE" "$APP"
 /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
-LAUNCH=$(xcrun simctl launch --terminate-running-process "$DEVICE" "$BUNDLE_ID") || { echo "Simulator launch failed"; exit 1; }
+APP_DATA=$(xcrun simctl get_app_container "$DEVICE" "$BUNDLE_ID" data)
+QA_REPORT="$APP_DATA/Library/Caches/GloryPadAudioQA.json"
+rm -f "$QA_REPORT"
+LAUNCH=$(xcrun simctl launch --terminate-running-process "$DEVICE" "$BUNDLE_ID" --glorypad-audio-qa) || { echo "Simulator launch failed"; exit 1; }
 echo "$LAUNCH" | tee "$OUT/launch.txt"
 PID=$(echo "$LAUNCH" | awk '{print $NF}')
 if [[ ! "$PID" =~ ^[0-9]+$ ]]; then echo "No launch PID returned"; exit 1; fi
@@ -64,4 +67,29 @@ test -s "$OUT/launch.png"
 kill -0 "$PID"
 xcrun simctl spawn "$DEVICE" log show --last 2m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/runtime.log" 2>&1 || true
 echo "PASS: GloryPad stayed alive for 15 seconds after native simulator launch."
+if [[ ! -s "$QA_REPORT" ]]; then
+    echo "Native AVAudioPlayer QA report missing: $QA_REPORT"
+    tail -n 100 "$OUT/runtime.log" || true
+    xcrun simctl terminate "$DEVICE" "$BUNDLE_ID" || true
+    exit 1
+fi
+cp "$QA_REPORT" "$OUT/native-audio-qa.json"
 xcrun simctl terminate "$DEVICE" "$BUNDLE_ID" || true
+python3 - "$OUT/native-audio-qa.json" <<'PY'
+import json,sys
+report=json.load(open(sys.argv[1]))
+required={
+    "initialGainZero", "firstPlaying", "nativeLoopEnabled",
+    "firstPlayheadAdvanced", "firstTargetReached", "nativeLoopWrapped",
+    "secondInitialGainZero", "overlapPlaying", "secondNativeLoopEnabled",
+    "crossfadeComplete", "stopCompleted", "playbackSession"
+}
+print(json.dumps(report, indent=2, ensure_ascii=False))
+checks=report.get("checks", {})
+if report.get("schema") != 1 or report.get("passed") is not True or any(checks.get(k) is not True for k in required):
+    raise SystemExit("Native AVAudioPlayer simulator QA failed")
+measured=report.get("measurements", {})
+if (measured.get("entryFadeSeconds"), measured.get("crossfadeSeconds"), measured.get("stopFadeSeconds")) != (2.0,2.2,1.5):
+    raise SystemExit("Unexpected native fade durations")
+print("PASS: Packaged native C/E playback, zero-volume entry, loop wrap, crossfade and stop.")
+PY

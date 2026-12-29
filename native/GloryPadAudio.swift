@@ -1,4 +1,5 @@
 // App-local Capacitor plugin, appended to the generated SceneDelegate.swift.
+import Foundation
 import AVFoundation
 import Capacitor
 
@@ -37,6 +38,15 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         ) { [weak self] notification in
             self?.handleInterruption(notification)
         }
+        #if targetEnvironment(simulator)
+        // Compiled out of the device binary; ordinary simulator launches also
+        // do not run this test without its dedicated launch argument.
+        if ProcessInfo.processInfo.arguments.contains("--glorypad-audio-qa") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.runSimulatorAudioQA()
+            }
+        }
+        #endif
     }
 
     deinit {
@@ -117,6 +127,35 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    // Shared by production plugin methods and the simulator-only QA.
+    private func startPlayer(url: URL, volume: Float, fade: TimeInterval) throws -> (player: AVAudioPlayer, initialGain: Float) {
+        let player = try AVAudioPlayer(contentsOf: url)
+        try activatePlaybackSession()
+        player.numberOfLoops = -1
+        player.volume = 0
+        let initialGain = player.volume
+        guard player.prepareToPlay(), player.play() else {
+            player.stop()
+            throw NSError(domain: "GloryPadAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not start native pad"])
+        }
+        let outgoing = current
+        current = player
+        targetVolume = volume
+        wantsPlayback = true
+        interrupted = false
+        fadeDeadline = ProcessInfo.processInfo.systemUptime + fade
+        player.setVolume(volume, fadeDuration: fade)
+        fadeTail(outgoing, seconds: fade)
+        return (player, initialGain)
+    }
+
+    private func stopPlayers(fade: TimeInterval) {
+        wantsPlayback = false
+        let player = current
+        current = nil
+        fadeTail(player, seconds: fade)
+    }
+
     @objc func playPad(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
             guard let epoch = call.getInt("epoch"), epoch >= self.latestEpoch else { call.resolve(); return }
@@ -126,25 +165,9 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             do {
-                let player = try AVAudioPlayer(contentsOf: url)
-                try self.activatePlaybackSession()
                 let volume = Float(max(0, min(1, call.getDouble("volume") ?? 0.75)))
                 let fade = max(0, min(3, (call.getDouble("fadeMs") ?? 2000) / 1000))
-                player.numberOfLoops = -1
-                player.volume = 0
-                guard player.prepareToPlay(), player.play() else {
-                    player.stop()
-                    call.reject("Could not start native pad")
-                    return
-                }
-                let outgoing = self.current
-                self.current = player
-                self.targetVolume = volume
-                self.wantsPlayback = true
-                self.interrupted = false
-                self.fadeDeadline = ProcessInfo.processInfo.systemUptime + fade
-                player.setVolume(volume, fadeDuration: fade)
-                self.fadeTail(outgoing, seconds: fade)
+                _ = try self.startPlayer(url: url, volume: volume, fade: fade)
                 call.resolve()
             } catch {
                 call.reject("Native pad audio unavailable", nil, error)
@@ -156,11 +179,8 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.main.async {
             guard let epoch = call.getInt("epoch"), epoch >= self.latestEpoch else { call.resolve(); return }
             self.latestEpoch = epoch
-            self.wantsPlayback = false
-            let player = self.current
-            self.current = nil
             let fade = max(0, min(3, (call.getDouble("fadeMs") ?? 1500) / 1000))
-            self.fadeTail(player, seconds: fade)
+            self.stopPlayers(fade: fade)
             call.resolve()
         }
     }
@@ -181,4 +201,108 @@ public final class GloryPadAudioPlugin: CAPPlugin, CAPBridgedPlugin {
             call.resolve()
         }
     }
+    #if targetEnvironment(simulator)
+    private final class AudioQARun {
+        var checks: [String: Bool] = [:]
+        var measured: [String: Any] = [:]
+        var error: String?
+    }
+
+    private func finishAudioQA(_ run: AudioQARun) {
+        // Never leave QA audio playing even after a failed check.
+        stopPlayers(fade: 0)
+        removeTail()
+        let names = ["initialGainZero", "firstPlaying", "nativeLoopEnabled",
+                     "firstPlayheadAdvanced", "firstTargetReached", "nativeLoopWrapped",
+                     "secondInitialGainZero", "overlapPlaying", "secondNativeLoopEnabled",
+                     "crossfadeComplete", "stopCompleted", "playbackSession"]
+        let ok = run.error == nil && names.allSatisfy { run.checks[$0] == true }
+        let report: [String: Any] = [
+            "schema": 1, "passed": ok,
+            "checks": run.checks,
+            "measurements": run.measured,
+            "volumeNote": "AVAudioPlayer.volume values are API property readings, not measured acoustic amplitude.",
+            "error": run.error ?? ""
+        ]
+        do {
+            let folder = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+            let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: folder.appendingPathComponent("GloryPadAudioQA.json"), options: .atomic)
+            print("GloryPadAudioQA: \(ok ? "PASS" : "FAIL")")
+        } catch {
+            print("GloryPadAudioQA: could not write report: \(error)")
+        }
+    }
+
+    private func runSimulatorAudioQA() {
+        let run = AudioQARun()
+        guard let firstURL = validatePath("assets/pads-foundations/C.m4a"),
+              let secondURL = validatePath("assets/pads-foundations/E.m4a") else {
+            run.error = "Packaged C or E AAC missing"
+            finishAudioQA(run)
+            return
+        }
+        let target: Float = 0.75
+        do {
+            let start = try startPlayer(url: firstURL, volume: target, fade: 2.0)
+            let first = start.player
+            run.measured["entryFadeSeconds"] = 2.0
+            run.measured["crossfadeSeconds"] = 2.2
+            run.measured["stopFadeSeconds"] = 1.5
+            run.measured["firstInitialVolumeProperty"] = start.initialGain
+            run.measured["firstDurationSeconds"] = first.duration
+            run.checks["initialGainZero"] = abs(start.initialGain) < 0.001
+            run.checks["firstPlaying"] = first.isPlaying
+            run.checks["nativeLoopEnabled"] = first.numberOfLoops == -1
+            run.checks["playbackSession"] = AVAudioSession.sharedInstance().category == .playback
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                run.measured["firstVolumePropertyAtHalfSecond"] = first.volume
+                run.measured["firstPlayheadAtHalfSecond"] = first.currentTime
+                run.checks["firstPlayheadAdvanced"] = first.isPlaying && first.currentTime > 0.03
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.75) {
+                    run.measured["firstVolumePropertyAfterFade"] = first.volume
+                    run.checks["firstTargetReached"] = abs(first.volume - target) < 0.03
+                    // Seek close to the loop boundary in QA only. A continuous
+                    // native repeat should cross it with the same player.
+                    first.currentTime = max(0, first.duration - 0.15)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                        run.measured["firstPlayheadAfterLoop"] = first.currentTime
+                        run.checks["nativeLoopWrapped"] = self.current === first &&
+                            first.isPlaying && first.currentTime < min(first.duration / 2, 3.0)
+                        do {
+                            let next = try self.startPlayer(url: secondURL, volume: target, fade: 2.2)
+                            let second = next.player
+                            run.measured["secondInitialVolumeProperty"] = next.initialGain
+                            run.checks["secondInitialGainZero"] = abs(next.initialGain) < 0.001
+                            run.checks["overlapPlaying"] = self.current === second &&
+                                self.tail === first && first.isPlaying && second.isPlaying
+                            run.checks["secondNativeLoopEnabled"] = second.numberOfLoops == -1
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                run.measured["crossfadeFirstVolumeProperty"] = first.volume
+                                run.measured["crossfadeSecondVolumeProperty"] = second.volume
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.9) {
+                                    run.measured["secondVolumePropertyAfterFade"] = second.volume
+                                    run.checks["crossfadeComplete"] = self.current === second &&
+                                        self.tail == nil && !first.isPlaying && second.isPlaying &&
+                                        abs(second.volume - target) < 0.03
+                                    self.stopPlayers(fade: 1.5)
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.7) {
+                                        run.checks["stopCompleted"] = self.current == nil && self.tail == nil && !second.isPlaying
+                                        self.finishAudioQA(run)
+                                    }
+                                }
+                            }
+                        } catch {
+                            run.error = error.localizedDescription
+                            self.finishAudioQA(run)
+                        }
+                    }
+                }
+            }
+        } catch {
+            run.error = error.localizedDescription
+            finishAudioQA(run)
+        }
+    }
+    #endif
 }
