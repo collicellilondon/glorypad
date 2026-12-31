@@ -1,6 +1,6 @@
 workflows:
   ios-app-store:
-    name: GloryPad 1.1 build 5 Private TestFlight Upload
+    name: GloryPad 1.2 build 6 Store Gallery Update
     instance_type: mac_mini_m2
     max_build_duration: 45
     integrations:
@@ -16,8 +16,8 @@ workflows:
       vars:
         APP_NAME: GloryPad
         BUNDLE_ID: com.sergiocollicelli.glorypad
-        MARKETING_VERSION: "1.1"
-        BUILD_NUMBER: "5"
+        MARKETING_VERSION: "1.2"
+        BUILD_NUMBER: "6"
         IOS_DEPLOYMENT_TARGET: "15.0"
         XCODE_WORKSPACE: ios/App/App.xcworkspace
         XCODE_PROJECT: ios/App/App.xcodeproj
