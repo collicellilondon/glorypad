@@ -20,7 +20,7 @@ import sys,pathlib,plistlib,hashlib,json,datetime
 app=pathlib.Path(sys.argv[1]); ent=plistlib.load(open(sys.argv[2],"rb")); profile=plistlib.load(open(sys.argv[3],"rb")); out=pathlib.Path(sys.argv[4])
 info=plistlib.load(open(app/'Info.plist','rb'))
 assert info['CFBundleIdentifier']=='com.sergiocollicelli.glorypad'
-assert info['CFBundleShortVersionString']=='1.1' and info['CFBundleVersion']=='5'
+assert info['CFBundleShortVersionString']=='1.2' and info['CFBundleVersion']=='6'
 assert 'audio' in info['UIBackgroundModes']
 assert not ent.get('get-task-allow',False) and not profile['Entitlements'].get('get-task-allow',False)
 assert not profile.get('ProvisionedDevices') and not profile.get('ProvisionsAllDevices',False)
@@ -49,4 +49,4 @@ report=dict(bundle=info['CFBundleIdentifier'],version=info['CFBundleShortVersion
 (out/'private-ipa-validation.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report,indent=2))
 PY
-echo "PASS: signed App Store distribution IPA, version 1.1 build 5, background audio, all 48 packaged AAC hashes and 16 offline QA checks. Upload only; no automatic distribution or App Store submission."
+echo "PASS: signed App Store distribution IPA, version 1.2 build 6, background audio, all 48 packaged AAC hashes and 16 offline QA checks. Upload only; no automatic distribution or App Store submission."
