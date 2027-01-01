@@ -158,3 +158,48 @@ if m.get("seamConditioningSeconds") != 0.015:
 print("PASS: Actual streamed AAC PCM envelope, all 48 full source loops, rapid tails, master, stop, seam fidelity and bounded buffer pool.")
 print("Physical output and screen-locked playback are NOT covered by offline QA.")
 PY
+
+# Store gallery evidence: use the very same compiled Release simulator app,
+# on a real 13-inch iPad simulator. No changes to the shipped app or assets.
+xcrun simctl shutdown "$DEVICE" || true
+IPAD=$(python3 - "$OUT/devices.json" <<'PYIPAD'
+import json,sys
+matches=[]
+for runtime,devices in json.load(open(sys.argv[1]))["devices"].items():
+    for d in devices:
+        name=d.get("name","")
+        if d.get("isAvailable",True) and "iPad Pro" in name and "13-inch" in name:
+            matches.append((d.get("state")=="Booted",runtime,name,d["udid"]))
+if not matches:
+    raise SystemExit("No 13-inch iPad Pro simulator available")
+print(sorted(matches,reverse=True)[0][-1])
+PYIPAD
+)
+echo "13-inch iPad simulator: $IPAD"
+xcrun simctl boot "$IPAD" || true
+python3 - "$IPAD" <<'PYBOOT'
+import subprocess,sys
+subprocess.run(["xcrun","simctl","bootstatus",sys.argv[1],"-b"],check=True,timeout=270)
+PYBOOT
+xcrun simctl status_bar "$IPAD" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState unplugged --batteryLevel 100 || true
+xcrun simctl install "$IPAD" "$APP"
+IPAD_LAUNCH=$(xcrun simctl launch --terminate-running-process "$IPAD" "$BUNDLE_ID")
+echo "$IPAD_LAUNCH" | tee "$OUT/ipad-launch.txt"
+IPAD_PID=$(echo "$IPAD_LAUNCH" | awk '{print $NF}')
+[[ "$IPAD_PID" =~ ^[0-9]+$ ]]
+sleep 20
+kill -0 "$IPAD_PID"
+xcrun simctl io "$IPAD" screenshot "$OUT/ipad13-live.png"
+python3 - "$OUT/ipad13-live.png" <<'PYPNG'
+import struct,sys
+with open(sys.argv[1],"rb") as f:
+    header=f.read(24)
+assert header[:8]==b"\x89PNG\r\n\x1a\n"
+w,h=struct.unpack(">II",header[16:24])
+print("Actual iPad portrait screenshot:",w,h)
+if (w,h) not in [(2064,2752),(2048,2732)]:
+    raise SystemExit("Wrong 13-inch iPad portrait capture dimensions")
+PYPNG
+xcrun simctl terminate "$IPAD" "$BUNDLE_ID" || true
+xcrun simctl shutdown "$IPAD" || true
+echo "PASS: 13-inch iPad native launch screenshot saved for manual gallery inspection."
