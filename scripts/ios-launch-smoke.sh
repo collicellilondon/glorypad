@@ -181,15 +181,19 @@ python3 - "$IPAD" <<'PYBOOT'
 import subprocess,sys
 subprocess.run(["xcrun","simctl","bootstatus",sys.argv[1],"-b"],check=True,timeout=270)
 PYBOOT
-xcrun simctl status_bar "$IPAD" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState unplugged --batteryLevel 100 || true
+xcrun simctl status_bar "$IPAD" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 || true
 xcrun simctl install "$IPAD" "$APP"
 IPAD_LAUNCH=$(xcrun simctl launch --terminate-running-process "$IPAD" "$BUNDLE_ID")
 echo "$IPAD_LAUNCH" | tee "$OUT/ipad-launch.txt"
 IPAD_PID=$(echo "$IPAD_LAUNCH" | awk '{print $NF}')
 [[ "$IPAD_PID" =~ ^[0-9]+$ ]]
-sleep 20
-kill -0 "$IPAD_PID"
+for wait_seconds in 20 30 30; do
+    sleep "$wait_seconds"
+    kill -0 "$IPAD_PID"
+    xcrun simctl io "$IPAD" screenshot "$OUT/ipad13-$(date +%s).png"
+done
 xcrun simctl io "$IPAD" screenshot "$OUT/ipad13-live.png"
+xcrun simctl spawn "$IPAD" log show --last 3m --predicate 'process == "App" OR process == "GloryPad"' --style compact > "$OUT/ipad-runtime.log" 2>&1 || true
 python3 - "$OUT/ipad13-live.png" <<'PYPNG'
 import struct,sys
 with open(sys.argv[1],"rb") as f:
